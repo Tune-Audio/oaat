@@ -392,7 +392,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
         // Deferred FormatAccept state: (stream_id, auto response, fail-open
         // deadline). While set, the accept is withheld until the application
         // confirms the audio device is ready through the control channel.
-        let mut pending_accept: Option<(String, Message, tokio::time::Instant)> = None;
+        // The response is `None` after a counter-proposal: the device is
+        // opened at the countered format, but the counter already answered
+        // the proposal, so the application's confirmation is swallowed
+        // instead of reaching the controller as a second answer.
+        let mut pending_accept: Option<(String, Option<Message>, tokio::time::Instant)> = None;
 
         // Main control message loop: TCP messages from the controller,
         // application messages to forward (device-ready confirmations,
@@ -409,8 +413,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
             tokio::select! {
                 _ = tokio::time::sleep_until(accept_deadline), if pending_accept.is_some() => {
                     let (sid, auto, _) = pending_accept.take().expect("guarded by is_some");
-                    warn!(stream_id = %sid, "device ready confirmation timed out (5s), sending auto accept");
-                    writer.write_all(&FrameCodec::encode(&auto)).await?;
+                    if let Some(auto) = auto {
+                        warn!(stream_id = %sid, "device ready confirmation timed out (5s), sending auto accept");
+                        writer.write_all(&FrameCodec::encode(&auto)).await?;
+                    } else {
+                        warn!(stream_id = %sid, "device ready confirmation timed out (5s) after a counter-proposal");
+                    }
                 }
 
                 Some(msg) = control_rx.recv() => {
@@ -431,9 +439,14 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
                         _ => false,
                     };
                     if resolves_pending {
-                        pending_accept = None;
-                        debug!("device ready, sending format response");
-                        writer.write_all(&FrameCodec::encode(&msg)).await?;
+                        let answers_controller =
+                            pending_accept.take().is_some_and(|(_, auto, _)| auto.is_some());
+                        if answers_controller {
+                            debug!("device ready, sending format response");
+                            writer.write_all(&FrameCodec::encode(&msg)).await?;
+                        } else {
+                            debug!("device ready at the countered format, nothing to send");
+                        }
                     } else if pending_accept.is_some() {
                         // Stale confirmation from a previous stream: drop it,
                         // it must not satisfy the wrong negotiation.
@@ -468,39 +481,64 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
                             writer.write_all(&FrameCodec::encode(&response)).await?;
                         }
 
-                        match &response {
-                            Message::FormatAccept(_) => {
-                                current_format = Some(fp.format);
-                                current_sample_rate = Some(fp.sample_rate);
+                        // The format the device must be opened at, if any.
+                        // Never the proposal itself unless it was accepted
+                        // (forum 2730: 352.8 kHz proposed, 176.4 kHz
+                        // countered and streamed, ALSA opened at 352.8 kHz).
+                        let (to_open, auto) = match response {
+                            Message::FormatAccept(accept) => {
                                 let _ = event_tx
                                     .send(EndpointEvent::FormatAccepted {
                                         stream_id: fp.stream_id.clone(),
                                     })
                                     .await;
+                                (Some(fp), deferred.then_some(Message::FormatAccept(accept)))
                             }
-                            Message::FormatReject(r) => {
+                            // Tune takes the counter-proposal as the agreed
+                            // format: it plays it without proposing it again.
+                            // The device is opened at the countered format;
+                            // a controller that proposes it again gets an
+                            // accept and the device is reconfigured.
+                            Message::FormatCounter(counter) => (
+                                Some(FormatPropose {
+                                    stream_id: counter.stream_id,
+                                    format: counter.format,
+                                    sample_rate: counter.sample_rate,
+                                    channels: counter.channels,
+                                    channel_layout: counter.channel_layout,
+                                    bits_per_sample: counter.bits_per_sample,
+                                    dsd_rate: counter.dsd_rate,
+                                }),
+                                None,
+                            ),
+                            Message::FormatReject(reject) => {
                                 let _ = event_tx
                                     .send(EndpointEvent::FormatRejected {
                                         stream_id: fp.stream_id.clone(),
-                                        reason: r.reason.clone(),
+                                        reason: reject.reason,
                                     })
                                     .await;
+                                (None, None)
                             }
-                            _ => {}
-                        }
+                            _ => (None, None),
+                        };
 
-                        let stream_id = fp.stream_id.clone();
-                        let _ = event_tx.send(EndpointEvent::FormatProposed(fp)).await;
-
-                        if deferred {
-                            // Resolved by the control_rx select arm (device
-                            // ready confirmation) or the fail-open timer.
-                            pending_accept = Some((
-                                stream_id,
-                                response,
-                                tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(5),
-                            ));
+                        if let Some(open) = to_open {
+                            current_format = Some(open.format);
+                            current_sample_rate = Some(open.sample_rate);
+                            let stream_id = open.stream_id.clone();
+                            let _ = event_tx.send(EndpointEvent::FormatProposed(open)).await;
+                            if defer_format_accept {
+                                // Resolved by the control_rx select arm
+                                // (device ready confirmation) or the
+                                // fail-open timer.
+                                pending_accept = Some((
+                                    stream_id,
+                                    auto,
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(5),
+                                ));
+                            }
                         }
                     }
                     Message::NextTrackPrepare(ntp) => {
@@ -896,6 +934,250 @@ fn now_ns() -> u64 {
 mod tests {
     use super::*;
     use oaat_core::format::{AudioFormat, ChannelLayout};
+
+    /// A PCM endpoint limited to `max_rate`, as oaat-cli announces it.
+    fn pcm_caps(max_rate: u32) -> EndpointCapabilities {
+        EndpointCapabilities {
+            pcm_max_rate: max_rate,
+            pcm_max_bits: 24,
+            dsd_max_rate: None,
+            channels_max: 2,
+            formats: vec![AudioFormat::PcmS24le],
+            volume: None,
+            gapless: true,
+            seek: true,
+        }
+    }
+
+    fn pcm_propose(stream_id: &str, sample_rate: u32) -> FormatPropose {
+        FormatPropose {
+            stream_id: stream_id.into(),
+            format: AudioFormat::PcmS24le,
+            sample_rate,
+            channels: 2,
+            channel_layout: ChannelLayout::Stereo,
+            bits_per_sample: 24,
+            dsd_rate: None,
+        }
+    }
+
+    /// The controller side of an in-memory session: a session with deferred
+    /// accept (as oaat-cli runs it) on one end, this handle on the other.
+    struct Controller {
+        stream: tokio::io::DuplexStream,
+        codec: FrameCodec,
+        events: mpsc::Receiver<EndpointEvent>,
+        app_tx: mpsc::Sender<Message>,
+        _session: tokio::task::JoinHandle<()>,
+    }
+
+    impl Controller {
+        async fn connect(caps: EndpointCapabilities) -> Self {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let udp =
+                || async { Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("udp bind")) };
+            let (event_tx, events) = mpsc::channel(64);
+            let (app_tx, mut app_rx) = mpsc::channel(16);
+            let session = EndpointSession::new(
+                theirs,
+                udp().await,
+                udp().await,
+                event_tx,
+                "ep".into(),
+                "Endpoint".into(),
+                caps,
+                0,
+                0,
+                100,
+                Arc::new(SharedClock::new()),
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            );
+            let session = tokio::spawn(async move {
+                let _ = session.run(&mut app_rx, true).await;
+            });
+            let mut controller = Self {
+                stream: ours,
+                codec: FrameCodec::new(),
+                events,
+                app_tx,
+                _session: session,
+            };
+            controller
+                .send(Message::Hello(Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    controller_id: "c".into(),
+                    controller_name: "Controller".into(),
+                    clock_port: 0,
+                    features: vec![],
+                }))
+                .await;
+            assert!(matches!(
+                controller.recv().await,
+                Some(Message::HelloAck(_))
+            ));
+            assert!(matches!(
+                controller.event().await,
+                Some(EndpointEvent::Connected { .. })
+            ));
+            controller
+        }
+
+        async fn send(&mut self, msg: Message) {
+            self.stream
+                .write_all(&FrameCodec::encode(&msg))
+                .await
+                .expect("write to endpoint");
+        }
+
+        /// The next message from the endpoint, `None` after 300 ms of silence.
+        async fn recv(&mut self) -> Option<Message> {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(msg) = self.codec.decode_next().expect("decode") {
+                    return Some(msg);
+                }
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    self.stream.read(&mut buf),
+                )
+                .await
+                .ok()?
+                .expect("read from endpoint");
+                self.codec.feed(&buf[..n]);
+            }
+        }
+
+        /// The next event sent to the application, `None` after 300 ms.
+        async fn event(&mut self) -> Option<EndpointEvent> {
+            tokio::time::timeout(std::time::Duration::from_millis(300), self.events.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+    }
+
+    /// Forum 2730 (Sabaj D5): Tune proposed 352.8 kHz, the endpoint
+    /// countered 176.4 kHz and Tune streamed 176.4 kHz, but the application
+    /// was told to open the device at 352.8 kHz and a FormatAccept for it
+    /// went to the controller: accelerated playback, underruns every 8 s.
+    /// After a counter, the device is opened at the countered format and
+    /// nothing but the counter answers the proposal.
+    #[tokio::test]
+    async fn apres_une_contre_proposition_le_peripherique_s_ouvre_au_format_contre_propose() {
+        let mut c = Controller::connect(pcm_caps(192_000)).await;
+        c.send(Message::FormatPropose(pcm_propose("tune-1", 352_800)))
+            .await;
+
+        match c.recv().await {
+            Some(Message::FormatCounter(fc)) => {
+                assert_eq!(fc.stream_id, "tune-1");
+                assert_eq!(fc.sample_rate, 176_400);
+            }
+            other => panic!("expected FormatCounter, got {other:?}"),
+        }
+        match c.event().await {
+            Some(EndpointEvent::FormatProposed(fp)) => {
+                assert_eq!(fp.stream_id, "tune-1");
+                assert_eq!(fp.sample_rate, 176_400, "device opened at the proposal");
+                assert_eq!(fp.format, AudioFormat::PcmS24le);
+                assert_eq!(fp.bits_per_sample, 24);
+            }
+            other => panic!("expected FormatProposed at 176.4 kHz, got {other:?}"),
+        }
+
+        // The application opens the device and confirms, as oaat-cli does:
+        // the counter already answered, the confirmation must not reach the
+        // controller as an accept.
+        c.app_tx
+            .send(Message::FormatAccept(FormatAccept {
+                stream_id: "tune-1".into(),
+            }))
+            .await
+            .unwrap();
+        let after = c.recv().await;
+        assert!(
+            after.is_none(),
+            "nothing may follow the counter, got {after:?}"
+        );
+        let event = c.event().await;
+        assert!(event.is_none(), "unexpected event {event:?}");
+
+        // A controller that proposes the countered format again gets an
+        // accept once the device is ready.
+        c.send(Message::FormatPropose(pcm_propose("tune-1", 176_400)))
+            .await;
+        assert!(matches!(
+            c.event().await,
+            Some(EndpointEvent::FormatAccepted { .. })
+        ));
+        assert!(matches!(
+            c.event().await,
+            Some(EndpointEvent::FormatProposed(fp)) if fp.sample_rate == 176_400
+        ));
+        c.app_tx
+            .send(Message::FormatAccept(FormatAccept {
+                stream_id: "tune-1".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(c.recv().await, Some(Message::FormatAccept(a)) if a.stream_id == "tune-1")
+        );
+    }
+
+    /// A refused proposal opens nothing and confirms nothing.
+    #[tokio::test]
+    async fn un_refus_n_ouvre_rien() {
+        let mut c = Controller::connect(pcm_caps(192_000)).await;
+        let mut dsd = pcm_propose("tune-1", 2_822_400);
+        dsd.format = AudioFormat::DsdU8;
+        dsd.dsd_rate = Some(64);
+        c.send(Message::FormatPropose(dsd)).await;
+
+        assert!(matches!(c.recv().await, Some(Message::FormatReject(_))));
+        assert!(matches!(
+            c.event().await,
+            Some(EndpointEvent::FormatRejected { .. })
+        ));
+        let event = c.event().await;
+        assert!(
+            event.is_none(),
+            "nothing to open after a reject, got {event:?}"
+        );
+    }
+
+    /// Non-regression: an accepted proposal opens the device at the proposed
+    /// format and the accept waits for the device.
+    #[tokio::test]
+    async fn une_proposition_acceptee_ouvre_le_peripherique_puis_confirme() {
+        let mut c = Controller::connect(pcm_caps(192_000)).await;
+        c.send(Message::FormatPropose(pcm_propose("tune-1", 96_000)))
+            .await;
+
+        assert!(matches!(
+            c.event().await,
+            Some(EndpointEvent::FormatAccepted { .. })
+        ));
+        assert!(matches!(
+            c.event().await,
+            Some(EndpointEvent::FormatProposed(fp)) if fp.sample_rate == 96_000
+        ));
+        let early = c.recv().await;
+        assert!(
+            early.is_none(),
+            "accept sent before the device is ready: {early:?}"
+        );
+
+        c.app_tx
+            .send(Message::FormatAccept(FormatAccept {
+                stream_id: "tune-1".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(c.recv().await, Some(Message::FormatAccept(a)) if a.stream_id == "tune-1")
+        );
+    }
 
     fn dsd_caps(max: u16) -> EndpointCapabilities {
         EndpointCapabilities {
