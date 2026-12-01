@@ -14,7 +14,7 @@ use tracing::info;
 /// # id = "living-room-1"   # fixed endpoint ID (default: generated, in /var/tmp)
 ///
 /// [capabilities]
-/// pcm_max_rate = 192000
+/// # pcm_max_rate = 192000   # default: probed from the hw: device, else 192000
 /// pcm_max_bits = 24
 /// channels_max = 2
 /// # dsd = false
@@ -109,10 +109,16 @@ pub struct EndpointSection {
     pub id: Option<String>,
 }
 
+/// PCM maximum rate announced when none is configured and the device
+/// cannot be probed.
+pub const DEFAULT_PCM_MAX_RATE: u32 = 192_000;
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct CapabilitiesSection {
-    pub pcm_max_rate: u32,
+    /// Explicit PCM maximum rate. Unset, the rate is probed from the `hw:`
+    /// device at startup, [`DEFAULT_PCM_MAX_RATE`] when it cannot be.
+    pub pcm_max_rate: Option<u32>,
     pub pcm_max_bits: u8,
     pub channels_max: u8,
     pub dsd: bool,
@@ -140,7 +146,7 @@ impl Default for EndpointSection {
 impl Default for CapabilitiesSection {
     fn default() -> Self {
         Self {
-            pcm_max_rate: 192000,
+            pcm_max_rate: None,
             pcm_max_bits: 24,
             channels_max: 2,
             dsd: false,
@@ -215,7 +221,7 @@ mod tests {
         let cfg = EndpointFileConfig::default();
         assert_eq!(cfg.endpoint.name, "OAAT Endpoint");
         assert_eq!(cfg.endpoint.port, 9740);
-        assert_eq!(cfg.capabilities.pcm_max_rate, 192000);
+        assert_eq!(cfg.capabilities.pcm_max_rate, None);
         assert_eq!(cfg.capabilities.pcm_max_bits, 24);
         assert_eq!(cfg.capabilities.channels_max, 2);
         assert_eq!(cfg.logging.level, "info");
@@ -232,7 +238,7 @@ port = 9750
         assert_eq!(cfg.endpoint.name, "My DAC");
         assert_eq!(cfg.endpoint.port, 9750);
         // defaults for rest
-        assert_eq!(cfg.capabilities.pcm_max_rate, 192000);
+        assert_eq!(cfg.capabilities.pcm_max_rate, None);
     }
 
     #[test]
@@ -256,7 +262,7 @@ level = "debug"
         let cfg: EndpointFileConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.endpoint.name, "Living Room DAC");
         assert_eq!(cfg.endpoint.audio_device.as_deref(), Some("hw:1,0"));
-        assert_eq!(cfg.capabilities.pcm_max_rate, 384000);
+        assert_eq!(cfg.capabilities.pcm_max_rate, Some(384000));
         assert_eq!(cfg.capabilities.pcm_max_bits, 32);
         assert_eq!(cfg.capabilities.channels_max, 8);
         assert!(cfg.capabilities.dsd);

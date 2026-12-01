@@ -1264,6 +1264,86 @@ impl AlsaDirectOutput {
     }
 }
 
+/// Standard PCM rates the endpoint can announce as `pcm_max_rate`, both
+/// families, highest first.
+const PCM_RATES: [u32; 10] = [
+    768_000, 705_600, 384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100,
+];
+
+/// The highest PCM rate to announce (`pcm_max_rate`) for the configured
+/// device, from the standard rates its `hw:` device accepts in stereo, or
+/// `None` when it cannot be told: the device is not a `hw:` one (`default`
+/// resamples, its range says nothing about the DAC) or the probe could not
+/// run (device busy or absent at startup). The caller then keeps its
+/// default. `probe` is given the `hw:` device and the rates to try, and
+/// returns those the device accepts.
+///
+/// Forum 2730 (Sabaj D5): with a fixed 192 kHz, a 352.8 kHz stream was
+/// counter-proposed at 176.4 kHz to a DAC that plays 768 kHz.
+pub(crate) fn announced_pcm_max(
+    device_name: Option<&str>,
+    probe: impl FnOnce(&str, &[u32]) -> Result<Vec<u32>, String>,
+) -> Option<u32> {
+    let device = dsd_hw_device(&resolve_device_name(device_name));
+    if !device.starts_with("hw:") {
+        info!(
+            device = %device,
+            "PCM rates not probed (not a hw: device), keeping the default maximum"
+        );
+        return None;
+    }
+    match probe(&device, &PCM_RATES) {
+        Ok(accepted) => {
+            let max = PCM_RATES.iter().copied().find(|r| accepted.contains(r));
+            match max {
+                Some(max) => info!(device = %device, pcm_max_rate = max, "PCM rates probed"),
+                None => warn!(
+                    device = %device,
+                    "no standard PCM rate accepted by the probe, keeping the default maximum"
+                ),
+            }
+            max
+        }
+        Err(e) => {
+            warn!(
+                device = %device,
+                error = %e,
+                "PCM rate probe could not run (device busy or absent at startup), keeping the default maximum"
+            );
+            None
+        }
+    }
+}
+
+/// Which of `rates` the `hw:` device accepts in stereo, interleaved: the
+/// hw_params space is queried, nothing is played. Opened non-blocking and
+/// closed on return, like [`probe_dsd_rates`].
+fn probe_pcm_rates(device: &str, rates: &[u32]) -> Result<Vec<u32>, String> {
+    use alsa::pcm::{Access, HwParams};
+    use alsa::{Direction, PCM};
+
+    let err = |what: &str, e: alsa::Error| format!("{device}: {what}: {e}");
+    let pcm = PCM::new(device, Direction::Playback, true).map_err(|e| err("open", e))?;
+    let hwp = HwParams::any(&pcm).map_err(|e| err("hw params", e))?;
+    hwp.set_access(Access::RWInterleaved)
+        .map_err(|e| err("access", e))?;
+    hwp.set_channels(2).map_err(|e| err("channels", e))?;
+    Ok(rates
+        .iter()
+        .copied()
+        .filter(|&r| hwp.test_rate(r).is_ok())
+        .collect())
+}
+
+impl AlsaDirectOutput {
+    /// The `pcm_max_rate` to announce for `device_name`, probed from its
+    /// `hw:` device; `None` when it cannot be probed. See
+    /// [`announced_pcm_max`].
+    pub fn pcm_max_rate(device_name: Option<&str>) -> Option<u32> {
+        announced_pcm_max(device_name, probe_pcm_rates)
+    }
+}
+
 /// ALSA format name + rate for the device.
 /// DsdU8 arrives with the DSD *bit* rate (e.g. 2_822_400); ALSA DSD_U32 uses rate/32.
 fn alsa_format_and_rate(format: AudioFormat, sample_rate: u32) -> Option<(&'static str, u32)> {
@@ -2211,6 +2291,35 @@ mod tests {
             ("hw:CARD=Hugo2,DEV=0", "DSD_U32_BE", 88_200)
         );
         out.stop();
+    }
+
+    // -- PCM maximum rate announced (pcm_max_rate) --
+
+    #[test]
+    fn sonde_pcm_annonce_la_plus_haute_cadence_acceptee_du_peripherique_hw() {
+        let mut asked = None;
+        let max = announced_pcm_max(Some("plughw:CARD=D5,DEV=0"), |device, rates| {
+            asked = Some(device.to_string());
+            Ok(rates.iter().copied().filter(|&r| r <= 768_000).collect())
+        });
+        assert_eq!(max, Some(768_000));
+        assert_eq!(asked.as_deref(), Some("hw:CARD=D5,DEV=0"));
+
+        let max = announced_pcm_max(Some("hw:1,0"), |_, _| Ok(vec![44_100, 48_000, 96_000]));
+        assert_eq!(max, Some(96_000));
+    }
+
+    #[test]
+    fn sonde_pcm_impossible_garde_le_maximum_par_defaut() {
+        assert_eq!(
+            announced_pcm_max(Some("hw:1,0"), |_, _| Err("busy".into())),
+            None
+        );
+        assert_eq!(announced_pcm_max(Some("hw:1,0"), |_, _| Ok(vec![])), None);
+        assert_eq!(
+            announced_pcm_max(None, |_, _| panic!("default is not probed")),
+            None
+        );
     }
 
     // -- Native DSD rates announced (dsd_max_rate) --
