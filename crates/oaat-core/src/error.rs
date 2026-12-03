@@ -26,6 +26,14 @@ pub enum OaatError {
     #[error("message too large: {0} bytes")]
     MessageTooLarge(usize),
 
+    /// A client spoke HTTP to the OAAT control port (a browser pointed at
+    /// the bridge's port instead of its web UI).
+    #[error(
+        "HTTP request received on the OAAT control port; \
+         the web UI is on port 9741 (localhost by default)"
+    )]
+    HttpOnControlPort,
+
     #[error("incomplete frame: need {need} bytes, have {have}")]
     IncompleteFrame { need: usize, have: usize },
 

@@ -76,6 +76,12 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// that the device is stuck (a drain or write that never returns): the
 /// thread is left behind instead of blocking the endpoint for good (#62).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long `write_audio()` waits for room in a full queue. A healthy
+/// device frees a slot every period (125 ms); past this the device is stuck
+/// (a write that never returns) and the payload is dropped, so the caller,
+/// the endpoint's main loop, never blocks for good (forum 3217: SIGTERM
+/// went unanswered).
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Reopen delay cap while the device keeps failing (e.g. DAC unplugged).
 const RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// A device that played at least this long was healthy: the next failure
@@ -122,6 +128,10 @@ pub(crate) trait PcmDevice: Send {
     fn drain(&mut self);
     /// Discard what is buffered (intentional stop).
     fn discard(&mut self);
+    /// Frames written but not played yet (`snd_pcm_delay`), when known.
+    fn delay(&self) -> Option<i64> {
+        None
+    }
 }
 
 pub(crate) type DeviceOpener =
@@ -146,6 +156,30 @@ struct Writer {
     /// Disconnected when the writer thread returns: lets `shutdown()` wait
     /// for it with a deadline.
     done: Receiver<()>,
+    /// What this writer holds: queued bytes and device delay.
+    level: Arc<Level>,
+    /// Bytes per device frame, and device rate: to turn `level` into frames
+    /// at the stream rate.
+    frame_bytes: usize,
+    device_rate: u32,
+}
+
+/// Audio held between `write_audio()` and the DAC, per writer thread (a
+/// thread left behind keeps its own, it cannot disturb the next one).
+#[derive(Default)]
+struct Level {
+    /// Bytes queued for the writer thread, not yet handed to ALSA.
+    queued_bytes: AtomicU64,
+    /// Device frames in the ALSA buffer at the last write
+    /// (`snd_pcm_delay`); 0 while the device is closed.
+    device_frames: AtomicU64,
+}
+
+impl Level {
+    /// Every payload is added before it is sent, so this never goes below 0.
+    fn sub_queued(&self, bytes: usize) {
+        self.queued_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+    }
 }
 
 pub struct AlsaDirectOutput {
@@ -162,6 +196,7 @@ pub struct AlsaDirectOutput {
     idle_close: Duration,
     open_timeout: Duration,
     shutdown_timeout: Duration,
+    write_stall_timeout: Duration,
     #[cfg(feature = "flac")]
     flac_stream: Option<crate::flac_decoder::FlacStreamDecoder>,
 }
@@ -184,8 +219,24 @@ impl AlsaDirectOutput {
     /// (`plughw:CARD=<id>,DEV=<n>`), or `None` to play on `default`.
     /// See [`choose_dac`] for the rules.
     pub fn auto_detect_usb_dac() -> Option<String> {
+        Self::auto_detect_dac(None)
+    }
+
+    /// Like [`auto_detect_usb_dac`](Self::auto_detect_usb_dac), but a
+    /// `preferred_card` (the `[dac] card` of the configuration, an index or
+    /// a card ID) wins when it has a playback device: the sound then comes
+    /// out of the card whose mixer the hardware volume drives (forum 3217).
+    pub fn auto_detect_dac(preferred_card: Option<&str>) -> Option<String> {
         let devices = playback_devices();
-        let chosen = choose_dac(&devices);
+        if let Some(card) = preferred_card
+            && find_card(&devices, card).is_none()
+        {
+            warn!(
+                card,
+                "[dac] card has no playback device, auto-detecting the DAC instead"
+            );
+        }
+        let chosen = choose_dac_for(&devices, preferred_card);
         match &chosen {
             Some(name) => info!(device = %name, "audio device auto-detected"),
             None => info!(
@@ -194,6 +245,13 @@ impl AlsaDirectOutput {
             ),
         }
         chosen
+    }
+
+    /// True when `device_name` plays on a card other than `mixer_card`:
+    /// the hardware volume would then act on another card than the one
+    /// that plays. False when either card cannot be told (`default`).
+    pub fn plays_on_another_card(device_name: &str, mixer_card: &str) -> bool {
+        cards_differ(&playback_devices(), device_name, mixer_card)
     }
 
     pub fn current_device_name(&self) -> Option<&str> {
@@ -219,6 +277,7 @@ impl AlsaDirectOutput {
             idle_close: IDLE_CLOSE,
             open_timeout: OPEN_TIMEOUT,
             shutdown_timeout: SHUTDOWN_TIMEOUT,
+            write_stall_timeout: WRITE_STALL_TIMEOUT,
             #[cfg(feature = "flac")]
             flac_stream: None,
         }
@@ -468,18 +527,49 @@ impl AlsaDirectOutput {
         let Some(w) = self.writer.as_ref() else {
             return 0;
         };
-        match w.tx.try_send(bytes) {
-            Ok(()) => frames,
-            Err(TrySendError::Full(bytes)) => match w.tx.send(bytes) {
-                Ok(()) => frames,
-                Err(_) => 0,
-            },
-            Err(TrySendError::Disconnected(_)) => 0,
+        let len = bytes.len();
+        // Counted before the send: the writer may take it out right away.
+        w.level.queued_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        let mut bytes = bytes;
+        let deadline = Instant::now() + self.write_stall_timeout;
+        loop {
+            match w.tx.try_send(bytes) {
+                Ok(()) => return frames,
+                Err(TrySendError::Full(back)) => {
+                    // Backpressure: wait for room, but not forever.
+                    if Instant::now() >= deadline {
+                        w.level.sub_queued(len);
+                        warn!(
+                            waited_ms = self.write_stall_timeout.as_millis() as u64,
+                            "ALSA writer not consuming (device stuck), audio dropped"
+                        );
+                        return 0;
+                    }
+                    bytes = back;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    w.level.sub_queued(len);
+                    return 0;
+                }
+            }
         }
     }
 
+    /// Frames held between `write_audio()` and the DAC output, at the
+    /// stream rate: what is queued for the writer thread, plus what the
+    /// ALSA buffer held at the last write (`snd_pcm_delay`). 0 when no
+    /// stream is configured.
     pub fn buffer_level(&self) -> usize {
-        0
+        let Some(w) = self.writer.as_ref() else {
+            return 0;
+        };
+        let queued = w.level.queued_bytes.load(Ordering::Relaxed) / w.frame_bytes.max(1) as u64;
+        let device = w.level.device_frames.load(Ordering::Relaxed);
+        let frames = queued + device;
+        // Device frames to stream frames: they differ for DSD (32-bit
+        // DSD_U32_BE words) only.
+        (frames * self.sample_rate.max(1) as u64 / w.device_rate.max(1) as u64) as usize
     }
 
     /// Playback position is not tracked on this output.
@@ -532,12 +622,16 @@ fn spawn_writer(
     let (done_tx, done) = std::sync::mpsc::sync_channel::<()>(0);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
+    let level = Arc::new(Level::default());
+    let level_t = level.clone();
+    let frame_bytes = params.frame_bytes();
+    let device_rate = params.rate;
     let handle = std::thread::Builder::new()
         .name("oaat-alsa-writer".into())
         .spawn(move || {
             // Dropped when the thread returns, even on a panic.
             let _done = done_tx;
-            writer_loop(rx, opened_tx, params, opener, shared, stop_t, idle_close)
+            writer_loop(rx, opened_tx, params, opener, shared, level_t, stop_t, idle_close)
         })
         .expect("spawn ALSA writer thread");
     (
@@ -546,6 +640,9 @@ fn spawn_writer(
             stop,
             handle,
             done,
+            level,
+            frame_bytes,
+            device_rate,
         },
         opened_rx,
     )
@@ -556,6 +653,7 @@ struct DeviceSlot {
     params: DeviceParams,
     opener: DeviceOpener,
     shared: Arc<Shared>,
+    level: Arc<Level>,
     dev: Option<Box<dyn PcmDevice>>,
     opened_at: Option<Instant>,
     retry_at: Option<Instant>,
@@ -617,6 +715,7 @@ impl DeviceSlot {
     fn fail(&mut self, error: &str) {
         self.dev = None;
         self.shared.open.store(false, Ordering::Relaxed);
+        self.level.device_frames.store(0, Ordering::Relaxed);
         self.schedule_retry();
         warn!(
             device = %self.params.device,
@@ -636,6 +735,7 @@ impl DeviceSlot {
             drop(dev);
             self.shared.open.store(false, Ordering::Relaxed);
         }
+        self.level.device_frames.store(0, Ordering::Relaxed);
         self.opened_at = None;
     }
 
@@ -674,12 +774,14 @@ impl DeviceSlot {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     rx: Receiver<Vec<u8>>,
     opened: SyncSender<Result<(), String>>,
     params: DeviceParams,
     opener: DeviceOpener,
     shared: Arc<Shared>,
+    level: Arc<Level>,
     stop: Arc<AtomicBool>,
     idle_close: Duration,
 ) {
@@ -687,6 +789,7 @@ fn writer_loop(
         params,
         opener,
         shared,
+        level,
         dev: None,
         opened_at: None,
         retry_at: None,
@@ -717,6 +820,7 @@ fn writer_loop(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        slot.level.sub_queued(data.len());
         if stop.load(Ordering::Relaxed) {
             break; // flush/drop: the rest of the queue is discarded
         }
@@ -728,6 +832,10 @@ fn writer_loop(
         let active = gen_now == pause_gen && last_write.elapsed() < idle_close;
         pause_gen = gen_now;
         slot.write_all(&data, active);
+        let delay = slot.dev.as_ref().and_then(|d| d.delay()).unwrap_or(0);
+        slot.level
+            .device_frames
+            .store(delay.max(0) as u64, Ordering::Relaxed);
         last_write = Instant::now();
     }
     let discard = stop.load(Ordering::Relaxed);
@@ -801,6 +909,10 @@ impl PcmDevice for AlsaPcm {
 
     fn discard(&mut self) {
         let _ = self.pcm.drop();
+    }
+
+    fn delay(&self) -> Option<i64> {
+        self.pcm.delay().ok()
     }
 }
 
@@ -1094,6 +1206,79 @@ pub(crate) fn choose_dac(devices: &[PlaybackDevice]) -> Option<String> {
         return Some(first.plughw_name());
     }
     None
+}
+
+/// The playback device of `card` (an index, `1`, or a card ID, `P15N2`,
+/// as `[dac] card` and `amixer -c` take it). HDMI is skipped unless the
+/// card has nothing else.
+fn find_card<'a>(devices: &'a [PlaybackDevice], card: &str) -> Option<&'a PlaybackDevice> {
+    let card = card.trim();
+    let of_card: Vec<&PlaybackDevice> = devices
+        .iter()
+        .filter(|d| {
+            card.parse::<i32>().ok() == Some(d.card)
+                || (!d.card_id.is_empty() && d.card_id.eq_ignore_ascii_case(card))
+        })
+        .collect();
+    of_card
+        .iter()
+        .find(|d| !d.is_hdmi())
+        .or(of_card.first())
+        .copied()
+}
+
+/// [`choose_dac`], except that a `preferred_card` with a playback device
+/// wins (forum 3217: with two USB cards, the first one was taken while the
+/// hardware volume drove `[dac] card`, the other one).
+pub(crate) fn choose_dac_for(
+    devices: &[PlaybackDevice],
+    preferred_card: Option<&str>,
+) -> Option<String> {
+    if let Some(d) = preferred_card.and_then(|c| find_card(devices, c)) {
+        return Some(d.plughw_name());
+    }
+    choose_dac(devices)
+}
+
+/// The card an ALSA device name plays on, as `amixer -c` takes it: the card
+/// ID (`plughw:CARD=P15N2,DEV=0` → `P15N2`) or index (`hw:1,0` → `1`). An
+/// `aplay -l` line gives its card ID. `None` for names without a card
+/// (`default`).
+pub fn card_of_device(name: &str) -> Option<String> {
+    if let Some(plughw) = plughw_from_aplay_line(name) {
+        return card_of_device(&plughw);
+    }
+    let (_, args) = name.split_once(':')?;
+    let first = args.split(',').next()?.trim();
+    let card = first.strip_prefix("CARD=").unwrap_or(first).trim();
+    if card.is_empty() {
+        return None;
+    }
+    if first.starts_with("CARD=") || card.parse::<u32>().is_ok() {
+        Some(card.to_string())
+    } else {
+        None
+    }
+}
+
+/// The card index of `card` (index or ID), when the device list knows it.
+fn card_index(devices: &[PlaybackDevice], card: &str) -> Option<i32> {
+    card.trim()
+        .parse::<i32>()
+        .ok()
+        .or_else(|| find_card(devices, card).map(|d| d.card))
+}
+
+/// See [`AlsaDirectOutput::plays_on_another_card`].
+fn cards_differ(devices: &[PlaybackDevice], device_name: &str, mixer_card: &str) -> bool {
+    let Some(out_card) = card_of_device(device_name) else {
+        return false;
+    };
+    match (card_index(devices, &out_card), card_index(devices, mixer_card)) {
+        (Some(a), Some(b)) => a != b,
+        // A card the list does not know: compare the names as given.
+        _ => !out_card.eq_ignore_ascii_case(mixer_card.trim()),
+    }
 }
 
 /// `card 1: Hugo2 [Chord Hugo2], device 0: USB Audio [USB Audio]`, as
@@ -1410,6 +1595,11 @@ mod tests {
         slow_open: Option<(&'static str, Duration)>,
         /// `drain()` takes this long (a stuck device).
         slow_drain: Duration,
+        /// Every `write()` takes this long (a device that consumes slowly,
+        /// or not at all).
+        slow_write: Duration,
+        /// What `delay()` answers (`snd_pcm_delay`).
+        delay: Option<i64>,
     }
 
     /// A stand-in for the ALSA PCM: records frames, plays scripted errors,
@@ -1421,6 +1611,8 @@ mod tests {
 
     impl PcmDevice for FakeDevice {
         fn write(&mut self, data: &[u8]) -> Result<usize, DeviceError> {
+            let slow = self.st.lock().unwrap().slow_write;
+            sleep(slow);
             let mut st = self.st.lock().unwrap();
             let idx = st.writes;
             st.writes += 1;
@@ -1448,6 +1640,9 @@ mod tests {
         }
         fn discard(&mut self) {
             self.st.lock().unwrap().discards += 1;
+        }
+        fn delay(&self) -> Option<i64> {
+            self.st.lock().unwrap().delay
         }
     }
 
@@ -2367,5 +2562,127 @@ mod tests {
         });
         assert_eq!(max, None);
         assert!(logs.contains("could not run"), "{logs}");
+    }
+
+    // -- Forum 3217: two USB cards, [dac] card, buffer level, stuck device --
+
+    /// The Raspberry Pi of forum 3217: on-board outputs and two USB cards,
+    /// the DAC wanted (P15N2) being the second one.
+    fn rpi_two_usb_cards() -> Vec<PlaybackDevice> {
+        let mut devices = rpi_onboard();
+        devices.push(card(3, "Audio", "USB Audio Device", "USB-Audio", "USB Audio"));
+        devices.push(card(4, "P15N2", "P15N2 USB DAC", "USB-Audio", "USB Audio"));
+        devices
+    }
+
+    #[test]
+    fn la_carte_du_mixeur_dac_card_est_preferee_a_la_premiere_carte_usb() {
+        let devices = rpi_two_usb_cards();
+        // Without a preference: the first USB card, as before.
+        assert_eq!(
+            choose_dac_for(&devices, None).as_deref(),
+            Some("plughw:CARD=Audio,DEV=0")
+        );
+        // [dac] card = 4, or = "P15N2": that card.
+        for pref in ["4", "P15N2", "p15n2"] {
+            assert_eq!(
+                choose_dac_for(&devices, Some(pref)).as_deref(),
+                Some("plughw:CARD=P15N2,DEV=0"),
+                "[dac] card = {pref}"
+            );
+        }
+        // A card with no playback device: the usual auto-detection.
+        assert_eq!(
+            choose_dac_for(&devices, Some("9")).as_deref(),
+            Some("plughw:CARD=Audio,DEV=0")
+        );
+    }
+
+    #[test]
+    fn la_carte_d_un_nom_de_peripherique_est_deduite() {
+        assert_eq!(card_of_device("plughw:CARD=P15N2,DEV=0").as_deref(), Some("P15N2"));
+        assert_eq!(card_of_device("hw:CARD=P15N2,DEV=0").as_deref(), Some("P15N2"));
+        assert_eq!(card_of_device("sysdefault:CARD=P15N2").as_deref(), Some("P15N2"));
+        assert_eq!(card_of_device("hw:1,0").as_deref(), Some("1"));
+        assert_eq!(card_of_device("plughw:4").as_deref(), Some("4"));
+        assert_eq!(
+            card_of_device("card 4: P15N2 [P15N2 USB DAC], device 0: USB Audio [USB Audio]")
+                .as_deref(),
+            Some("P15N2")
+        );
+        assert_eq!(card_of_device("default"), None);
+    }
+
+    #[test]
+    fn une_sortie_et_un_mixeur_sur_deux_cartes_sont_detectes() {
+        let devices = rpi_two_usb_cards();
+        // What forum 3217 had: sound on the first USB card, volume on 4.
+        assert!(cards_differ(&devices, "plughw:CARD=Audio,DEV=0", "4"));
+        assert!(cards_differ(&devices, "plughw:CARD=Audio,DEV=0", "P15N2"));
+        // Same card, by index or by ID.
+        assert!(!cards_differ(&devices, "plughw:CARD=P15N2,DEV=0", "4"));
+        assert!(!cards_differ(&devices, "hw:4,0", "P15N2"));
+        assert!(!cards_differ(&devices, "plughw:CARD=P15N2,DEV=0", "p15n2"));
+        // `default`: the card cannot be told, no warning.
+        assert!(!cards_differ(&devices, "default", "4"));
+    }
+
+    /// `buffer_level()` was always 0 (`buf=0` in the logs): it counts what
+    /// is queued for the writer thread plus the ALSA buffer.
+    #[test]
+    fn le_niveau_de_tampon_compte_la_file_et_le_tampon_alsa() {
+        let (st, opener) = fake();
+        let mut out = AlsaDirectOutput::with_opener(opener);
+        assert_eq!(out.buffer_level(), 0, "no stream configured");
+        out.configure_with_device(AudioFormat::PcmS16le, 48_000, 2, Some("hw:1,0"))
+            .unwrap();
+        out.play();
+        // The ALSA buffer holds 4800 frames after each write.
+        st.lock().unwrap().delay = Some(4_800);
+        out.write_audio(&[0u8; 4 * 100]);
+        wait_until("first write", || st.lock().unwrap().writes >= 1);
+        wait_until("level updated", || out.buffer_level() == 4_800);
+
+        // A slow device: payloads pile up in the queue and are counted.
+        st.lock().unwrap().slow_write = Duration::from_millis(300);
+        for _ in 0..4 {
+            out.write_audio(&[0u8; 4 * 100]);
+        }
+        let level = out.buffer_level();
+        assert!(
+            level >= 4_800 + 300,
+            "3 payloads of 100 frames at least are queued: {level}"
+        );
+        st.lock().unwrap().slow_write = Duration::ZERO;
+        out.release();
+        assert_eq!(out.buffer_level(), 0, "released: nothing held");
+    }
+
+    /// Forum 3217: a device that stops consuming must not block the caller
+    /// (the endpoint's main loop) for good: past the stall deadline the
+    /// payload is dropped.
+    #[test]
+    fn un_peripherique_qui_ne_consomme_plus_ne_bloque_pas_l_appelant() {
+        let (st, opener) = fake();
+        let mut out = AlsaDirectOutput::with_opener(opener);
+        out.write_stall_timeout = Duration::from_millis(200);
+        out.shutdown_timeout = Duration::from_millis(200);
+        out.configure_with_device(AudioFormat::PcmS16le, 48_000, 2, Some("hw:1,0"))
+            .unwrap();
+        out.play();
+        st.lock().unwrap().slow_write = Duration::from_secs(3600);
+        let started = Instant::now();
+        // The writer takes the first payload and never returns; the queue
+        // fills, then every further write must give up after ~200 ms.
+        for _ in 0..(WRITE_QUEUE_PAYLOADS + 3) {
+            out.write_audio(&[0u8; 4 * 10]);
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "write_audio blocked on a stuck device: {took:?}"
+        );
+        // The stuck thread is left behind on release.
+        out.release();
     }
 }

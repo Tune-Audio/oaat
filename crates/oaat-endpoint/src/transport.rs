@@ -95,6 +95,15 @@ pub enum VolumeCommand {
 
 pub struct EndpointTransport;
 
+/// A control message the application sent while no controller session is
+/// established: there is nobody to send it to.
+fn drop_without_controller(msg: &Message) {
+    debug!(
+        message = ?std::mem::discriminant(msg),
+        "no controller session, control message dropped"
+    );
+}
+
 impl EndpointTransport {
     pub async fn run(
         config: EndpointConfig,
@@ -145,7 +154,20 @@ impl EndpointTransport {
         );
 
         loop {
-            let (stream, peer) = match tcp_listener.accept().await {
+            // While no controller is connected, what the application sends
+            // on the control channel (stream_stats of the stream that just
+            // ended…) has nobody to go to: it is dropped. Left in the
+            // channel, it filled it, and the application, blocked on its
+            // next send, stopped handling everything else, SIGTERM included
+            // (forum 3217).
+            let accepted = tokio::select! {
+                r = tcp_listener.accept() => r,
+                Some(msg) = control_rx.recv() => {
+                    drop_without_controller(&msg);
+                    continue;
+                }
+            };
+            let (stream, peer) = match accepted {
                 Ok(s) => s,
                 Err(e) => {
                     warn!(error = %e, "accept failed, retrying in 1s");
@@ -304,9 +326,17 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
         let mut codec = FrameCodec::new();
         let mut read_buf = [0u8; 8192];
 
-        // Phase 1: wait for Hello
+        // Phase 1: wait for Hello. The control channel is drained meanwhile,
+        // as while waiting for a connection: a client that connects and says
+        // nothing must not block the application.
         let hello = loop {
-            let n = reader.read(&mut read_buf).await?;
+            let n = tokio::select! {
+                r = reader.read(&mut read_buf) => r?,
+                Some(msg) = control_rx.recv() => {
+                    drop_without_controller(&msg);
+                    continue;
+                }
+            };
             if n == 0 {
                 let _ = event_tx.send(EndpointEvent::Disconnected).await;
                 return Ok(());
@@ -946,5 +976,77 @@ mod tests {
             negotiate_format(&dsd_caps(64), &dsd_propose(128)),
             Message::FormatReject(_)
         ));
+    }
+
+    fn stats() -> Message {
+        Message::StreamStats(StreamStats {
+            stream_id: "s1".into(),
+            buffer_frames: 0,
+            drift_us: 0,
+            corrections_net_frames: 0,
+            packets_lost: 0,
+            packets_recovered: 0,
+            bit_perfect: true,
+            underruns: 0,
+        })
+    }
+
+    /// Forum 3217: after a disconnection the application kept sending
+    /// stream_stats; with no session nothing read the control channel, it
+    /// filled up and the application blocked on its next send, never seeing
+    /// SIGTERM again (systemd killed it after 90 s). With no controller, and
+    /// with a client that connected but sent no Hello, sends must go through.
+    #[tokio::test]
+    async fn le_canal_de_controle_ne_se_bouche_pas_sans_controleur() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let config = EndpointConfig {
+            endpoint_id: "ep-3217".into(),
+            endpoint_name: "ep-3217".into(),
+            control_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            audio_addr: "127.0.0.1:0".parse().unwrap(),
+            clock_addr: "127.0.0.1:0".parse().unwrap(),
+            capabilities: dsd_caps(64),
+            buffer_size_ms: 1000,
+            tls: false,
+            defer_format_accept: true,
+        };
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let transport = tokio::spawn(EndpointTransport::run(config, event_tx, ctrl_rx));
+
+        // No controller connected: 64 sends on a 4-slot channel.
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..64 {
+                ctrl_tx.send(stats()).await.unwrap();
+            }
+        })
+        .await;
+        assert!(sent.is_ok(), "control channel blocked while no controller is connected");
+
+        // A client that connects and never says Hello (a port scanner, a
+        // browser that waits).
+        let mut silent = None;
+        for _ in 0..100 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(c) => {
+                    silent = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+        assert!(silent.is_some(), "endpoint not listening");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..64 {
+                ctrl_tx.send(stats()).await.unwrap();
+            }
+        })
+        .await;
+        assert!(sent.is_ok(), "control channel blocked by a client that sent no Hello");
+        transport.abort();
     }
 }
