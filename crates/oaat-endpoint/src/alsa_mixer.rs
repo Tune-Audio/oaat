@@ -9,7 +9,8 @@ use tracing::{info, warn};
 ///
 /// Controls are resolved by name first; numid fallbacks remain for ESS HATs.
 pub struct AlsaMixer {
-    card: u32,
+    /// As `amixer -c` takes it: a card index (`1`) or ID (`P15N2`).
+    card: String,
     volume_numid: Option<u32>,
     volume_min: i32,
     volume_max: i32,
@@ -18,8 +19,14 @@ pub struct AlsaMixer {
 
 impl AlsaMixer {
     pub fn new(card: u32) -> Self {
+        Self::for_card(&card.to_string())
+    }
+
+    /// The mixer of `card`, an index (`"1"`) or a card ID (`"P15N2"`, stable
+    /// across reboots, unlike the index).
+    pub fn for_card(card: &str) -> Self {
         let mut mixer = Self {
-            card,
+            card: card.trim().to_string(),
             volume_numid: None,
             volume_min: 0,
             volume_max: 100,
@@ -36,7 +43,7 @@ impl AlsaMixer {
             self.volume_min = 0;
             self.volume_max = 100;
             self.mute_numid = Some(2);
-            warn!(card = self.card, "amixer contents unavailable; using numid 1/2 fallback");
+            warn!(card = %self.card, "amixer contents unavailable; using numid 1/2 fallback");
             return;
         };
 
@@ -46,7 +53,7 @@ impl AlsaMixer {
             self.volume_min = min;
             self.volume_max = if max > min { max } else { min + 1 };
             info!(
-                card = self.card,
+                card = %self.card,
                 numid,
                 min = self.volume_min,
                 max = self.volume_max,
@@ -58,7 +65,7 @@ impl AlsaMixer {
             self.volume_min = 0;
             self.volume_max = 100;
             warn!(
-                card = self.card,
+                card = %self.card,
                 "no Playback Volume control; falling back to numid=1"
             );
         }
@@ -132,7 +139,7 @@ impl AlsaMixer {
 
     pub fn init(&self, fir_filter: Option<&str>) {
         self.set_mute(false);
-        info!(card = self.card, "DAC unmuted");
+        info!(card = %self.card, "DAC unmuted");
 
         if let Some(filter) = fir_filter
             && self.set_fir_filter(filter)
@@ -147,7 +154,7 @@ impl AlsaMixer {
 
     fn amixer_contents(&self) -> Option<String> {
         Command::new("amixer")
-            .args(["-c", &self.card.to_string(), "contents"])
+            .args(["-c", &self.card, "contents"])
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -156,7 +163,7 @@ impl AlsaMixer {
 
     fn amixer_cset(&self, control: &str, value: &str) -> bool {
         match Command::new("amixer")
-            .args(["-c", &self.card.to_string(), "cset", control, value])
+            .args(["-c", &self.card, "cset", control, value])
             .output()
         {
             Ok(out) if out.status.success() => true,
@@ -178,7 +185,7 @@ impl AlsaMixer {
 
     fn amixer_cget(&self, control: &str) -> Option<String> {
         Command::new("amixer")
-            .args(["-c", &self.card.to_string(), "cget", control])
+            .args(["-c", &self.card, "cget", control])
             .output()
             .ok()
             .filter(|o| o.status.success())
