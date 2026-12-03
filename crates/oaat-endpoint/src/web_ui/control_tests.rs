@@ -488,3 +488,24 @@ async fn loopback_listener_is_unreachable_from_another_interface() {
         "loopback-bound controls reachable on {other}"
     );
 }
+
+#[tokio::test]
+async fn device_selection_survives_restart_and_a_failed_save_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device");
+    let (handle, _) = BridgeStatusHandle::new(BridgeStatus::default());
+    let handle = handle.remember_device_at(path.clone());
+    let (devices, mut rx) = tokio::sync::mpsc::channel(1);
+    let select = || request("/api/device", None, Some("application/json"), None);
+    let local = policy(false, None);
+    let result = handle_request(select(), &handle, &devices, &None, &local).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    assert_eq!(rx.recv().await.as_deref(), Some("test device"));
+    assert_eq!(crate::device_preference::load(&path).unwrap().as_deref(), Some("test device"),
+        "the Bridge forgot the selected output on restart");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let result = handle_request(select(), &handle, &devices, &None, &local).await.unwrap();
+    assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(rx.try_recv().is_err());
+}

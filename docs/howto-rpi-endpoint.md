@@ -320,6 +320,10 @@ level = "info"
 # on_stop = "/usr/local/bin/oaat-state stop"
 ```
 
+To select a DAC, run `tune-bridge endpoint --list-devices` on the Bridge and use its ALSA card ID in the endpoint configuration, for example `audio_device = "plughw:CARD=USBDAC,DEV=0"` under `[endpoint]`. Replace `USBDAC` with the ID from your device list. The card ID stays valid when Linux changes card numbers.
+
+Select your DAC under **Audio output** on the Bridge status page. If a control token is configured, enter it before selecting the output. Your choice, also available through `POST /api/device`, applies on the next output configuration and is remembered across Bridge restarts. An explicit `--audio-device` on the launch command takes precedence.
+
 ### Status page and control access
 
 The status server binds to `127.0.0.1:9741` by default. An explicit
