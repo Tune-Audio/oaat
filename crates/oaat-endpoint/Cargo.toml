@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+tempfile = "3"
 oaat-core = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

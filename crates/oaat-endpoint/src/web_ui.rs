@@ -68,6 +68,7 @@ impl Default for BridgeStatus {
 pub struct BridgeStatusHandle {
     inner: Arc<Mutex<BridgeStatus>>,
     notify: watch::Sender<()>,
+    device_preference: Option<Arc<Mutex<std::path::PathBuf>>>,
 }
 
 impl BridgeStatusHandle {
@@ -77,9 +78,34 @@ impl BridgeStatusHandle {
         let handle = Self {
             inner: inner.clone(),
             notify,
+            device_preference: None,
         };
         let reader = BridgeStatusReader { inner, _rx: rx };
         (handle, reader)
+    }
+
+    pub fn remember_device_at(mut self, path: std::path::PathBuf) -> Self {
+        self.device_preference = Some(Arc::new(Mutex::new(path)));
+        self
+    }
+
+    async fn switch_device(&self, tx: &DeviceSwitchTx, name: String) -> Result<(), ()> {
+        let permit = tx.clone().reserve_owned().await.map_err(|_| ())?;
+        if let Some(path) = &self.device_preference {
+            let path = path.clone().lock_owned().await;
+            // Publish the choice and enqueue it together, even if the HTTP caller
+            // disconnects. Concurrent selections reach disk and the player in order.
+            tokio::task::spawn_blocking(move || {
+                crate::device_preference::save(&path, &name)?;
+                permit.send(name);
+                Ok::<_, std::io::Error>(())
+            }).await.map_err(|_| ())?.map_err(|e| {
+                warn!(error = %e, "could not remember audio output");
+            })
+        } else {
+            permit.send(name);
+            Ok(())
+        }
     }
 
     pub async fn update<F: FnOnce(&mut BridgeStatus)>(&self, f: F) {
@@ -354,7 +380,7 @@ where
         }
         (&Method::GET, "/") | (&Method::GET, "/index.html") => {
             let status = status_handle.snapshot().await;
-            let html = render_html(&status);
+            let html = render_html(&status, policy.peer.ip().is_loopback() || policy.token.is_some(), policy.token.is_some());
             Ok(Response::builder()
                 .status(200)
                 .header("Content-Type", "text/html; charset=utf-8")
@@ -385,7 +411,13 @@ where
             match device_name {
                 Some(name) if !name.is_empty() => {
                     info!(device = %name, "web UI: device switch requested");
-                    let _ = device_switch_tx.send(name.clone()).await;
+                    if status_handle.switch_device(device_switch_tx, name.clone()).await.is_err() {
+                        return Ok(Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"ok":false,"error":"device switch unavailable"}"#)))
+                            .unwrap());
+                    }
                     Ok(Response::builder()
                         .status(200)
                         .header("Content-Type", "application/json")
@@ -410,47 +442,40 @@ where
     }
 }
 
-fn json_str(s: &Option<String>) -> String {
-    match s {
-        Some(v) => format!(r#""{}""#, v.replace('"', r#"\""#)),
-        None => "null".into(),
-    }
-}
-
 fn render_status_json(status: &BridgeStatus) -> String {
-    let devices_json: Vec<String> = status
-        .available_devices
-        .iter()
-        .map(|d| format!(r#""{}""#, d.replace('"', r#"\""#)))
-        .collect();
-    format!(
-        r#"{{"bridge_name":"{}","version":"{}","current_device":"{}","available_devices":[{}],"connected":{},"controller_name":{},"playing":{},"volume":{},"track_title":{},"track_artist":{},"track_album":{},"artwork_url":{},"stream_format":{},"stream_sample_rate":{},"stream_bits":{},"stream_channels":{}}}"#,
-        status.bridge_name.replace('"', r#"\""#),
-        status.version,
-        status.current_device.replace('"', r#"\""#),
-        devices_json.join(","),
-        status.connected,
-        json_str(&status.controller_name),
-        status.playing,
-        status.volume,
-        json_str(&status.track_title),
-        json_str(&status.track_artist),
-        json_str(&status.track_album),
-        json_str(&status.artwork_url),
-        json_str(&status.stream_format),
-        status.stream_sample_rate.unwrap_or(0),
-        status.stream_bits.unwrap_or(0),
-        status.stream_channels.unwrap_or(0),
-    )
+    serde_json::json!({
+        "bridge_name": status.bridge_name,
+        "version": status.version,
+        "current_device": status.current_device,
+        "available_devices": status.available_devices,
+        "connected": status.connected,
+        "controller_name": status.controller_name,
+        "playing": status.playing,
+        "volume": status.volume,
+        "track_title": status.track_title,
+        "track_artist": status.track_artist,
+        "track_album": status.track_album,
+        "artwork_url": status.artwork_url,
+        "stream_format": status.stream_format,
+        "stream_sample_rate": status.stream_sample_rate.unwrap_or(0),
+        "stream_bits": status.stream_bits.unwrap_or(0),
+        "stream_channels": status.stream_channels.unwrap_or(0),
+    }).to_string()
 }
 
-fn render_html(status: &BridgeStatus) -> String {
+fn escape_html(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace(char::from(39), "&#39;")
+}
+
+fn render_html(status: &BridgeStatus, can_select: bool, requires_token: bool) -> String {
     let now_playing = if status.playing {
-        let title = status.track_title.as_deref().unwrap_or("Unknown");
-        let artist = status.track_artist.as_deref().unwrap_or("");
-        let album = status.track_album.as_deref().unwrap_or("");
-        let artwork = status.artwork_url.as_deref().unwrap_or("");
+        let title = escape_html(status.track_title.as_deref().unwrap_or("Unknown"));
+        let artist = escape_html(status.track_artist.as_deref().unwrap_or(""));
+        let album = escape_html(status.track_album.as_deref().unwrap_or(""));
+        let artwork = escape_html(status.artwork_url.as_deref().unwrap_or(""));
         let format_badge = if let Some(ref fmt) = status.stream_format {
+            let fmt = escape_html(fmt);
             let rate = status.stream_sample_rate.unwrap_or(0);
             let bits = status.stream_bits.unwrap_or(0);
             let rate_khz = rate as f64 / 1000.0;
@@ -568,7 +593,13 @@ fn render_html(status: &BridgeStatus) -> String {
         <span class="vol-val" id="vol-val">{volume}%</span>
       </div>
     </div>
-    <div class="device">{current_device}</div>
+    <div class="device" id="device-current">{current_device}</div>
+    <div id="device-choice" hidden>
+      <label for="audio-output"></label>
+      <input type="password" autocomplete="off" hidden>
+      <select id="audio-output"></select>
+      <output role="status"></output>
+    </div>
   </main>
   <script>
     function setVol(v) {{
@@ -593,15 +624,18 @@ fn render_html(status: &BridgeStatus) -> String {
       }} catch(e) {{}}
     }}
     setInterval(poll, 3000);
+    {device_selector}
+    if ({can_select}) showDeviceSelector({requires_token}).catch(() => {{}});
   </script>
 </body>
 </html>"##,
-        bridge_name = status.bridge_name,
+        device_selector = include_str!("web_ui/device_selector.js"),
+        bridge_name = escape_html(&status.bridge_name),
         conn_dot = conn_dot,
-        conn_text = conn_text,
+        conn_text = escape_html(conn_text),
         now_playing = now_playing,
         volume = status.volume,
-        current_device = status.current_device,
+        current_device = escape_html(&status.current_device),
     )
 }
 

@@ -252,10 +252,17 @@ async fn run(cli: Cli) {
                 write_pid_file();
             }
 
-            let file_config = EndpointFileConfig::load(config.as_deref()).unwrap_or_else(|e| {
+            let mut file_config = EndpointFileConfig::load(config.as_deref()).unwrap_or_else(|e| {
                 eprintln!("config error: {e}");
                 std::process::exit(1);
             });
+
+            let output_file = oaat_endpoint::device_preference::path_for(port.unwrap_or(file_config.endpoint.port));
+            match oaat_endpoint::device_preference::load(&output_file) {
+                Ok(Some(device)) => file_config.endpoint.audio_device = Some(device),
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "could not read saved audio output"),
+            }
 
             // CLI args override config file values
             let ep_name = name.unwrap_or_else(|| {
@@ -515,6 +522,7 @@ async fn run_endpoint(
             playing: false,
         };
         let (handle, _reader) = web_ui::BridgeStatusHandle::new(initial_status);
+        let handle = handle.remember_device_at(oaat_endpoint::device_preference::path_for(port));
         let (switch_tx, switch_rx) = mpsc::channel::<String>(8);
         if web_ui_enabled {
             web_ui::start_web_ui_with_token(
