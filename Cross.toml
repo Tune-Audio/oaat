@@ -3,3 +3,12 @@ pre-build = [
     "dpkg --add-architecture arm64",
     "apt-get update && apt-get install -y libasound2-dev:arm64",
 ]
+
+# Raspberry Pi, 32-bit OS, ARMv7. armhf ALSA is only needed at link time: on
+# the board, the binary loads the system's own libasound. (ARMv6 is not built
+# with cross: see .github/scripts/build-armv6.sh.)
+[target.armv7-unknown-linux-gnueabihf]
+pre-build = [
+    "dpkg --add-architecture armhf",
+    "apt-get update && apt-get install -y libasound2-dev:armhf",
+]

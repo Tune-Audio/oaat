@@ -1,6 +1,6 @@
 # OAAT Endpoint — Raspberry Pi
 
-Setup scripts for running an OAAT audio endpoint on Raspberry Pi 3B+, 4, or 5 with an I2S DAC HAT.
+Setup scripts for running an OAAT audio endpoint on a Raspberry Pi with an I2S DAC HAT: Pi 3B+, 4 or 5, and, on a 32-bit OS, Pi Zero / Zero W, 1 and 2.
 
 ## Quick setup
 
@@ -9,7 +9,7 @@ ssh pi@oaat-endpoint.local
 curl -sL https://raw.githubusercontent.com/renesenses/oaat/main/dist/rpi/setup.sh | sudo bash -s -- --dac hifiberry
 ```
 
-Replace `hifiberry` with your DAC model (see the table below). Without `--dac`, the script asks for the model on the terminal, then handles everything automatically. The binary is installed as `/opt/oaat/tune-bridge`.
+Replace `hifiberry` with your DAC model (see the table below). Without `--dac`, the script asks for the model on the terminal, then handles everything automatically. The binary is installed as `/opt/oaat/tune-bridge`: the script downloads the published build for the board (`uname -m`: `armv6l`, `armv7l` or `aarch64`) and only builds from source on the board when none fits (`--build-from-source` forces it). Pi Zero W notes: see the full guide.
 
 ## Supported DACs
 

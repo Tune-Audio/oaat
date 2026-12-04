@@ -1,7 +1,12 @@
 #!/bin/bash
-# OAAT Endpoint setup for Raspberry Pi 3B+ / 4 / 5
+# OAAT Endpoint setup for Raspberry Pi (Zero / Zero W / 1 / 2 / 3 / 4 / 5)
 # Supports multiple I2S DAC HATs
-# Run as root: sudo bash setup.sh [--dac <model>]
+# Run as root: sudo bash setup.sh [--dac <model>] [--build-from-source]
+#
+# The script downloads the published tune-bridge binary for the board's
+# architecture (armv6l, armv7l, aarch64). If there is none, or it does not
+# run, it builds from source on the board with rustup (slow; very slow on a
+# single-core Pi Zero). --build-from-source skips the download.
 # Through a pipe: curl -sL …/setup.sh | sudo bash -s -- --dac <model>
 #   (without --dac, the menu reads the answer from the terminal, /dev/tty,
 #   since stdin is the script itself)
@@ -58,16 +63,21 @@ declare -A DAC_MAX_BITS=(
 )
 
 DAC_MODEL=""
+BUILD_FROM_SOURCE=0
 
-# Parse --dac argument
+# Parse arguments
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dac)
             DAC_MODEL="$2"
             shift 2
             ;;
+        --build-from-source)
+            BUILD_FROM_SOURCE=1
+            shift
+            ;;
         *)
-            echo "Usage: sudo bash setup.sh [--dac <model>]"
+            echo "Usage: sudo bash setup.sh [--dac <model>] [--build-from-source]"
             echo "Models: ${!DAC_OVERLAYS[*]}"
             exit 1
             ;;
@@ -136,8 +146,7 @@ echo ""
 echo "[1/7] Installation des dépendances système..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-    libasound2 libasound2-dev alsa-utils \
-    curl git build-essential pkg-config
+    libasound2 alsa-utils curl ca-certificates
 
 # 2. Swap (for RPi 3 with 1GB RAM)
 TOTAL_MEM=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
@@ -197,39 +206,88 @@ ctl.!default {
 ALSA
 echo "  -> /etc/asound.conf (hw:0,0 S32_LE)"
 
-# 5. Install Rust (if not present)
-echo "[5/7] Vérification de Rust..."
+# 5. Pick the published binary for this board
+echo "[5/7] Détection de l'architecture..."
 REAL_USER=$(logname 2>/dev/null || echo "${SUDO_USER:-pi}")
-REAL_HOME=$(eval echo "~$REAL_USER")
-
-if ! su - "$REAL_USER" -c 'command -v cargo' &>/dev/null; then
-    echo "  -> Installation de Rust..."
-    su - "$REAL_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y'
-else
-    RUST_VER=$(su - "$REAL_USER" -c 'rustc --version' 2>/dev/null)
-    echo "  -> Rust déjà installé : $RUST_VER"
-fi
-
-# 6. Build OAAT
-echo "[6/7] Compilation de OAAT (release)..."
 OAAT_DIR=/opt/oaat
+OAAT_REPO="renesenses/oaat"
+MACHINE=$(uname -m)
+# A 32-bit Raspberry Pi OS may run a 64-bit kernel (uname -m says aarch64)
+# over a 32-bit userland: the binary must match the userland.
+USERLAND=$(dpkg --print-architecture 2>/dev/null || echo unknown)
+case "$MACHINE" in
+    armv6l)
+        RUST_TARGET="arm-unknown-linux-gnueabihf" ;;
+    armv7l)
+        RUST_TARGET="armv7-unknown-linux-gnueabihf" ;;
+    aarch64|arm64)
+        if [ "$USERLAND" = "armhf" ]; then
+            RUST_TARGET="armv7-unknown-linux-gnueabihf"
+        else
+            RUST_TARGET="aarch64-unknown-linux-gnu"
+        fi
+        ;;
+    x86_64)
+        RUST_TARGET="x86_64-unknown-linux-gnu" ;;
+    *)
+        RUST_TARGET="" ;;
+esac
+echo "  -> uname -m : $MACHINE, userland : $USERLAND, cible : ${RUST_TARGET:-aucune}"
+
+# 6. Install OAAT: download, or build on the board as a fallback
+echo "[6/7] Installation de OAAT..."
 mkdir -p "$OAAT_DIR"
-# tune-server-rust#7958 — l'arbre appartient à l'utilisateur AVANT que git
-# et cargo y écrivent (cargo, lancé sous son nom, ne pouvait pas écrire
-# Cargo.lock dans un clone fait par root ; un `git pull` de root dans un
-# arbre de l'utilisateur est refusé, « dubious ownership »).
-chown -R "$REAL_USER":"$REAL_USER" "$OAAT_DIR"
-if [ ! -d "$OAAT_DIR/src" ]; then
-    su - "$REAL_USER" -c "git clone https://github.com/renesenses/oaat.git $OAAT_DIR/src"
-else
-    su - "$REAL_USER" -c "cd $OAAT_DIR/src && git pull --ff-only"
+INSTALLED=0
+
+if [ "$BUILD_FROM_SOURCE" = "0" ] && [ -n "$RUST_TARGET" ]; then
+    URL="https://github.com/$OAAT_REPO/releases/latest/download/tune-bridge-$RUST_TARGET.tar.gz"
+    TMP=$(mktemp -d)
+    echo "  -> Téléchargement : $URL"
+    if curl -fsSL --retry 3 -o "$TMP/tune-bridge.tar.gz" "$URL" \
+        && tar -xzf "$TMP/tune-bridge.tar.gz" -C "$TMP" tune-bridge \
+        && "$TMP/tune-bridge" --version >/dev/null 2>&1; then
+        install -m 0755 "$TMP/tune-bridge" "$OAAT_DIR/tune-bridge"
+        echo "  -> Binaire publié installé ($("$OAAT_DIR/tune-bridge" --version))"
+        INSTALLED=1
+    else
+        echo "  -> Pas de binaire publié utilisable pour $RUST_TARGET : compilation sur la carte."
+    fi
+    rm -rf "$TMP"
 fi
 
-cd "$OAAT_DIR/src"
-echo "  -> cargo build --release (cela peut prendre 8-20 min selon le modèle)..."
-# La cible s'appelle `tune-bridge` (crates/oaat-cli) ; l'ancienne cible `oaat` n'existe plus.
-su - "$REAL_USER" -c "cd $OAAT_DIR/src && source ~/.cargo/env && cargo build --release --bin tune-bridge"
-cp target/release/tune-bridge "$OAAT_DIR/tune-bridge"
+if [ "$INSTALLED" = "0" ]; then
+    echo "  -> Dépendances de compilation..."
+    apt-get install -y --no-install-recommends \
+        libasound2-dev git build-essential pkg-config
+
+    if ! su - "$REAL_USER" -c 'command -v cargo' &>/dev/null; then
+        echo "  -> Installation de Rust..."
+        su - "$REAL_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y'
+    else
+        RUST_VER=$(su - "$REAL_USER" -c 'rustc --version' 2>/dev/null)
+        echo "  -> Rust déjà installé : $RUST_VER"
+    fi
+
+    # tune-server-rust#7958 — l'arbre appartient à l'utilisateur AVANT que git
+    # et cargo y écrivent (cargo, lancé sous son nom, ne pouvait pas écrire
+    # Cargo.lock dans un clone fait par root ; un `git pull` de root dans un
+    # arbre de l'utilisateur est refusé, « dubious ownership »).
+    chown -R "$REAL_USER":"$REAL_USER" "$OAAT_DIR"
+    if [ ! -d "$OAAT_DIR/src" ]; then
+        su - "$REAL_USER" -c "git clone https://github.com/$OAAT_REPO.git $OAAT_DIR/src"
+    else
+        su - "$REAL_USER" -c "cd $OAAT_DIR/src && git pull --ff-only"
+    fi
+
+    cd "$OAAT_DIR/src"
+    echo "  -> cargo build --release (8-20 min sur un Pi 3/4, plusieurs heures sur un Pi Zero)..."
+    # La cible s'appelle `tune-bridge` (crates/oaat-cli) ; l'ancienne cible `oaat` n'existe plus.
+    # Un seul job sur une carte à 512 Mo : plusieurs rustc en parallèle épuisent la mémoire.
+    JOBS=""
+    [ "$TOTAL_MEM" -lt 1000 ] && JOBS="-j 1"
+    su - "$REAL_USER" -c "cd $OAAT_DIR/src && source ~/.cargo/env && cargo build --release $JOBS --bin tune-bridge"
+    cp target/release/tune-bridge "$OAAT_DIR/tune-bridge"
+fi
 
 # Generate config for this DAC
 cat > "$OAAT_DIR/endpoint.toml" << EOF
