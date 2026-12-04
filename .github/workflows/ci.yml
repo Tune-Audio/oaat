@@ -101,3 +101,28 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
+
+  # Raspberry Pi 32 bits : les deux cibles ARM publiees par release.yml,
+  # compilees ici avec la meme recette (cross + Cross.toml). Sans ce job, une
+  # dependance ou un type qui ne passe pas sur ARMv6/ARMv7 ne se verrait
+  # qu'au moment du tag.
+  cross-arm32:
+    name: cross ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [arm-unknown-linux-gnueabihf, armv7-unknown-linux-gnueabihf]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        run: cargo install cross --git https://github.com/cross-rs/cross
+
+      - name: Build
+        run: cross build --release -p oaat-cli --target ${{ matrix.target }}

@@ -59,6 +59,26 @@ The Raspberry Pi is the ideal companion:
 
 > **Note**: the RPi 3B+ is limited to 192 kHz by its I2S bus. For hi-res beyond that (352.8 / 384 kHz), prefer the RPi 4.
 
+### Raspberry Pi Zero W and 32-bit OS
+
+OAAT also publishes 32-bit binaries: `arm-unknown-linux-gnueabihf` (ARMv6: Pi Zero, Zero W, Pi 1) and `armv7-unknown-linux-gnueabihf` (Pi 2, and Pi 3 or later on a 32-bit OS). The setup script picks the right one from `uname -m` (`armv6l`, `armv7l`, `aarch64`).
+
+For a **Pi Zero W**:
+
+- **OS**: Raspberry Pi OS Lite **(32-bit)**. The 64-bit version does not run on the Zero W's ARMv6.
+- **Limits**: a single core and 512 MB of RAM. The Zero W has no Ethernet: it goes through 2.4 GHz Wi-Fi.
+- **Web interface**: if the board struggles, turn the status page off in `/opt/oaat/endpoint.toml`, then restart the service (`sudo systemctl restart oaat-endpoint`):
+
+  ```toml
+  [web_ui]
+  enabled = false
+  ```
+
+- **Swap**: plan for it. The script creates a 1 GB swap file when RAM is below 1.5 GB; keep it.
+- **Building on the board**: only a fallback, when no published binary fits. On a single core it takes several hours, and swap is a must.
+
+> **Note**: this setup has not been tried on a real Pi Zero W yet.
+
 ### The I2S DAC (HAT)
 
 OAAT supports every Raspberry Pi-compatible I2S DAC. Here are the most common ones:
@@ -95,7 +115,7 @@ OAAT supports every Raspberry Pi-compatible I2S DAC. Here are the most common on
 
 1. Open **Raspberry Pi Imager**
 2. **Choose device**: Raspberry Pi 3 or 4, depending on your model
-3. **Choose OS**: `Raspberry Pi OS (other)` → **Raspberry Pi OS Lite (64-bit)**
+3. **Choose OS**: `Raspberry Pi OS (other)` → **Raspberry Pi OS Lite (64-bit)** (or **Lite (32-bit)** for a Pi Zero, Zero W, 1 or 2)
    - The Desktop is not needed; a minimal system is what you want
 4. **Choose storage**: your microSD card
 5. **Before flashing**, click the gear icon (⚙️) to configure:
@@ -141,13 +161,13 @@ curl -sL https://raw.githubusercontent.com/renesenses/oaat/main/dist/rpi/setup.s
 
 The script asks you to pick your DAC, then:
 
-1. Installs the system dependencies (ALSA, build tools)
+1. Installs the system dependencies (ALSA)
 2. Configures the DAC overlay in `/boot/config.txt`
 3. Configures ALSA (`/etc/asound.conf`)
-4. Installs Rust and builds OAAT from source
+4. Downloads the published binary for the board's architecture; if there is none, or it does not start, installs Rust and builds OAAT from source (`--build-from-source` forces the build)
 5. Installs the systemd service
 
-**Build time**:
+**Build time** (only when the script builds on the board):
 - RPi 4: **~8 minutes** in `--release`
 - RPi 3B+: **~20 minutes** in `--release`
 
