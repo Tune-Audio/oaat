@@ -273,3 +273,60 @@ async fn une_ouverture_refusee_en_session_est_signalee_et_le_pcm_suivant_joue() 
         .count();
     assert!(opened_s32 >= 2, "both PCM streams opened the device:\n{log}");
 }
+
+/// `hw:` as a plug onto a PCM that does not exist: the DAC cannot be opened
+/// at all, whatever the format.
+const DAC_UNAVAILABLE: &str = "pcm.!hw { @args [ CARD DEV SUBDEV ] @args.CARD { type string } \
+     @args.DEV { type integer default 0 } @args.SUBDEV { type integer default -1 } \
+     type plug slave { pcm \"oaat_no_such_pcm\" } }\n";
+
+fn pcm16(stream_id: &str) -> FormatPropose {
+    // What Tune proposes for a CD-quality WAV on its direct path.
+    FormatPropose {
+        stream_id: stream_id.into(),
+        format: AudioFormat::PcmS16le,
+        sample_rate: 44_100,
+        channels: 2,
+        channel_layout: ChannelLayout::Stereo,
+        bits_per_sample: 16,
+        dsd_rate: None,
+    }
+}
+
+/// A 16-bit stream to a DAC that cannot be opened in any format is refused
+/// at negotiation (FormatReject, RFC §5.3: "cannot play this stream at
+/// all"), not accepted and then dropped while the device open is retried in
+/// the background. No counter-proposal: the endpoint has no format it can
+/// play to offer. Once the DAC is back, the next stream plays.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_dac_qui_ne_s_ouvre_dans_aucun_format_refuse_le_flux_a_la_negociation() {
+    let bridge = Bridge::start("aucun", DAC_PCM_ONLY);
+    let mut ep = bridge.connect().await;
+    set_dac(&bridge.home, DAC_UNAVAILABLE);
+
+    let t0 = Instant::now();
+    match propose(&bridge, &mut ep, pcm16("pcm16-1")).await {
+        Answer::Reject(reason) => assert!(
+            reason.contains("audio device configuration failed"),
+            "the reason carries the device error: {reason}"
+        ),
+        other => panic!(
+            "a DAC that cannot open must refuse, got {other:?}\n{}",
+            bridge.log()
+        ),
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "refused before the 5 s fail-open, took {:?}",
+        t0.elapsed()
+    );
+
+    set_dac(&bridge.home, DAC_PCM_ONLY);
+    match propose(&bridge, &mut ep, pcm16("pcm16-2")).await {
+        Answer::Accept => {}
+        other => panic!(
+            "the DAC is back, 16-bit must be accepted, got {other:?}\n{}",
+            bridge.log()
+        ),
+    }
+}
