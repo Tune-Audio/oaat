@@ -103,11 +103,11 @@ jobs:
         run: cargo clippy --workspace -- -D warnings
 
   # Raspberry Pi 32 bits : les deux cibles ARM publiees par release.yml,
-  # compilees ici avec la meme recette (cross + Cross.toml). Sans ce job, une
-  # dependance ou un type qui ne passe pas sur ARMv6/ARMv7 ne se verrait
-  # qu'au moment du tag.
-  cross-arm32:
-    name: cross ${{ matrix.target }}
+  # compilees ici avec la meme recette (ARMv7 : cross + Cross.toml ; ARMv6 :
+  # .github/scripts/build-armv6.sh). Sans ce job, une dependance ou un type
+  # qui ne passe pas sur ARMv6/ARMv7 ne se verrait qu'au moment du tag.
+  arm32:
+    name: build ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -121,8 +121,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+      - name: Build (ARMv7, cross)
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: |
+          cargo install cross --git https://github.com/cross-rs/cross
+          cross build --release -p oaat-cli --target ${{ matrix.target }}
 
-      - name: Build
-        run: cross build --release -p oaat-cli --target ${{ matrix.target }}
+      - name: Build (ARMv6, cargo-zigbuild)
+        if: matrix.target == 'arm-unknown-linux-gnueabihf'
+        run: .github/scripts/build-armv6.sh
