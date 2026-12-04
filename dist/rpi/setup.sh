@@ -13,6 +13,8 @@
 #   boss         Allo Boss
 #   iqaudio      IQaudio DAC+
 #   justboom     JustBoom DAC HAT
+#   hifiberry-digi      HifiBerry DIGI+ / DIGI2 Standard (S/PDIF)
+#   hifiberry-digi-pro  HifiBerry DIGI+ Pro / DIGI2 Pro (S/PDIF)
 
 set -e
 
@@ -28,6 +30,8 @@ declare -A DAC_OVERLAYS=(
     [boss]="allo-boss-dac-pcm512x-audio"
     [iqaudio]="iqaudio-dacplus"
     [justboom]="justboom-dac"
+    [hifiberry-digi]="hifiberry-digi"
+    [hifiberry-digi-pro]="hifiberry-digi-pro"
 )
 
 declare -A DAC_NAMES=(
@@ -37,6 +41,8 @@ declare -A DAC_NAMES=(
     [boss]="Allo Boss"
     [iqaudio]="IQaudio DAC+"
     [justboom]="JustBoom DAC HAT"
+    [hifiberry-digi]="HifiBerry DIGI+"
+    [hifiberry-digi-pro]="HifiBerry DIGI Pro"
 )
 
 declare -A DAC_MAX_RATE=(
@@ -46,6 +52,8 @@ declare -A DAC_MAX_RATE=(
     [boss]=384000
     [iqaudio]=192000
     [justboom]=384000
+    [hifiberry-digi]=192000
+    [hifiberry-digi-pro]=192000
 )
 
 declare -A DAC_MAX_BITS=(
@@ -55,6 +63,8 @@ declare -A DAC_MAX_BITS=(
     [boss]=32
     [iqaudio]=24
     [justboom]=32
+    [hifiberry-digi]=24
+    [hifiberry-digi-pro]=24
 )
 
 DAC_MODEL=""
@@ -84,15 +94,17 @@ if [ -z "$DAC_MODEL" ]; then
     echo "  4) Allo Boss"
     echo "  5) IQaudio DAC+"
     echo "  6) JustBoom DAC HAT"
+    echo "  7) HifiBerry DIGI+ / DIGI2 Standard (S/PDIF)"
+    echo "  8) HifiBerry DIGI+ Pro / DIGI2 Pro (S/PDIF)"
     echo ""
     # tune-server-rust#7958 — lancé par « curl … | sudo bash », l'entrée
     # standard EST le script : `read` y lisait la ligne suivante du script
     # (« Choix invalide »), et la réponse tapée partait au shell. La réponse
     # se lit sur le terminal ; sans terminal, on dit d'utiliser --dac.
     if [ -t 0 ]; then
-        read -r -p "Votre choix [1-6] : " choice
+        read -r -p "Votre choix [1-8] : " choice
     elif { exec 3</dev/tty; } 2>/dev/null; then
-        read -r -p "Votre choix [1-6] : " choice <&3
+        read -r -p "Votre choix [1-8] : " choice <&3
         exec 3<&-
     else
         echo "Aucun terminal pour lire le choix. / No terminal to read the choice from."
@@ -108,6 +120,8 @@ if [ -z "$DAC_MODEL" ]; then
         4) DAC_MODEL="boss" ;;
         5) DAC_MODEL="iqaudio" ;;
         6) DAC_MODEL="justboom" ;;
+        7) DAC_MODEL="hifiberry-digi" ;;
+        8) DAC_MODEL="hifiberry-digi-pro" ;;
         *)
             echo "Choix invalide."
             exit 1
@@ -163,21 +177,29 @@ echo "[3/7] Configuration de l'overlay DAC..."
 CONFIG=/boot/firmware/config.txt
 [ -f /boot/config.txt ] && ! [ -f "$CONFIG" ] && CONFIG=/boot/config.txt
 
-# Remove onboard audio and any existing DAC overlay
-if ! grep -q "dtoverlay=$DAC_OVERLAY" "$CONFIG"; then
+# Remove onboard audio and any existing DAC overlay.
+# The test is an exact-line match, and it also requires that no OTHER known
+# DAC overlay is left: a substring test (`grep "dtoverlay=hifiberry-digi"`)
+# also matched `hifiberry-digi-pro` (and `hifiberry-dacplus` matched
+# `hifiberry-dacplushd`), so switching cards on a re-run could leave two
+# overlays in config.txt.
+OVERLAY_RE="^dtoverlay=($(IFS='|'; echo "${DAC_OVERLAYS[*]}"))(,.*)?$"
+KNOWN_OVERLAY_LINES=$(grep -cE "$OVERLAY_RE" "$CONFIG" || true)
+if [ "$KNOWN_OVERLAY_LINES" = "1" ] && grep -qxF "dtoverlay=$DAC_OVERLAY" "$CONFIG"; then
+    echo "  -> Overlay $DAC_OVERLAY déjà configuré"
+else
     sed -i 's/^dtparam=audio=on/#dtparam=audio=on/' "$CONFIG"
-    # Remove any previous OAAT DAC overlay
+    # Remove any previous OAAT DAC overlay (every card the script knows,
+    # with or without overlay parameters)
     sed -i '/# OAAT DAC/d' "$CONFIG"
-    for overlay in i-sabre-q2m hifiberry-dacplus hifiberry-dacplushd allo-boss-dac-pcm512x-audio iqaudio-dacplus justboom-dac; do
-        sed -i "/^dtoverlay=$overlay$/d" "$CONFIG"
-    done
-    echo "" >> "$CONFIG"
-    echo "# OAAT DAC — $DAC_NAME" >> "$CONFIG"
-    echo "dtoverlay=$DAC_OVERLAY" >> "$CONFIG"
+    sed -i -E "/$OVERLAY_RE/d" "$CONFIG"
+    {
+        echo ""
+        echo "# OAAT DAC — $DAC_NAME"
+        echo "dtoverlay=$DAC_OVERLAY"
+    } >> "$CONFIG"
     echo "  -> Overlay $DAC_OVERLAY ajouté dans $CONFIG"
     NEEDS_REBOOT=1
-else
-    echo "  -> Overlay $DAC_OVERLAY déjà configuré"
 fi
 
 # 4. ALSA config

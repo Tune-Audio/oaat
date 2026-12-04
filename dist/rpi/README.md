@@ -21,6 +21,10 @@ Replace `hifiberry` with your DAC model (see the table below). Without `--dac`, 
 | Allo Boss | `allo-boss-dac-pcm512x-audio` | 384 kHz / 32 bits |
 | IQaudio DAC+ | `iqaudio-dacplus` | 192 kHz / 24 bits |
 | JustBoom DAC HAT | `justboom-dac` | 384 kHz / 32 bits |
+| HifiBerry DIGI+ / DIGI2 Standard (S/PDIF, `--dac hifiberry-digi`) | `hifiberry-digi` | 192 kHz / 24 bits |
+| HifiBerry DIGI+ Pro / DIGI2 Pro (S/PDIF, `--dac hifiberry-digi-pro`) | `hifiberry-digi-pro` | 192 kHz / 24 bits |
+
+The DIGI cards are S/PDIF outputs with no volume control: set the volume on the DAC or amplifier they feed.
 
 ## Non-interactive install
 

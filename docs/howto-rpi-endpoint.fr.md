@@ -71,8 +71,11 @@ OAAT supporte tous les DAC I2S compatibles Raspberry Pi. Voici les plus courants
 | **Allo Boss** | PCM5122 | 384 kHz / 32 bits | ~50 EUR | `allo-boss-dac-pcm512x-audio` |
 | **IQaudio DAC+** | PCM5122 | 192 kHz / 32 bits | ~30 EUR | `iqaudio-dacplus` |
 | **JustBoom DAC HAT** | PCM5122 | 384 kHz / 32 bits | ~35 EUR | `justboom-dac` |
+| **HifiBerry DIGI+ / DIGI2** (sortie S/PDIF ; Standard ou Pro) | WM8804 | 192 kHz / 24 bits | — | `hifiberry-digi` (Standard), `hifiberry-digi-pro` (Pro) |
 
 > **Important** : L'overlay Linux doit correspondre exactement à votre DAC. Un mauvais overlay = pas de son (erreur ALSA `-121` ou `-22`).
+
+> **Cartes S/PDIF (HifiBerry DIGI+ / DIGI2)** : la carte transmet le signal numérique tel quel et n'a aucune commande de volume. Le volume ne passe pas par elle : réglez-le sur le DAC ou l'amplificateur branché en S/PDIF. Si vous baissez le volume dans Tune, c'est le volume logiciel d'OAAT qui agit, et le flux n'est plus bit-perfect.
 
 ### Accessoires
 
@@ -194,6 +197,8 @@ dtoverlay=i-sabre-q2m              # Audiophonics ESS 9038Q2M
 #dtoverlay=allo-boss-dac-pcm512x-audio  # Allo Boss
 #dtoverlay=iqaudio-dacplus          # IQaudio DAC+
 #dtoverlay=justboom-dac             # JustBoom DAC HAT
+#dtoverlay=hifiberry-digi           # HifiBerry DIGI+ / DIGI2 Standard (S/PDIF)
+#dtoverlay=hifiberry-digi-pro       # HifiBerry DIGI+ Pro / DIGI2 Pro (S/PDIF)
 ```
 
 #### 3. Configurer ALSA
