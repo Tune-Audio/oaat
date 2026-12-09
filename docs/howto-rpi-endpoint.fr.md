@@ -300,6 +300,10 @@ level = "info"
 
 ### Exemples par DAC
 
+Pour choisir votre DAC, exécutez `tune-bridge endpoint --list-devices` sur le Bridge. Dans le fichier de configuration, sous `[endpoint]`, indiquez par exemple `audio_device = "plughw:CARD=USBDAC,DEV=0"`. Remplacez `USBDAC` par l’identifiant affiché pour votre DAC. Cet identifiant reste valable si Linux renumérote les cartes.
+
+Sur la page d’état du Bridge, choisissez votre DAC dans « Sortie audio ». Si un jeton de contrôle est configuré, saisissez-le avant de choisir la sortie. Ce choix, également accessible par `POST /api/device`, s’applique à la prochaine ouverture de la sortie et est conservé au redémarrage du Bridge. Si vous indiquez `--audio-device` au lancement, cette option reste prioritaire.
+
 #### Audiophonics ESS 9038Q2M
 
 Le ES9038Q2M supporte nativement S16_LE et S32_LE, des taux d'échantillonnage jusqu'à 384 kHz (voire 1.536 MHz en mode DSD), et dispose de contrôles ALSA avancés :
