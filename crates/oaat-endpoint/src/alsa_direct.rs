@@ -737,12 +737,70 @@ fn writer_loop(
 /// The real device: an ALSA PCM opened with the `alsa` crate.
 struct AlsaPcm {
     pcm: alsa::PCM,
-    /// S16_LE was asked for but the device only takes S32_LE: samples are
-    /// padded on write (`value << 16`, lossless, bit-perfect).
-    widen_s16: bool,
-    /// S32_LE was asked for but the device only takes S24_LE: samples are
-    /// shifted down on write (`value >> 8`, bit-perfect for 24-bit sources).
-    narrow_s32: bool,
+    /// How samples are rewritten for the format the device was opened with.
+    conversion: SampleConversion,
+}
+
+/// How samples are rewritten on write when the device does not take the
+/// format the stream arrives in. Every conversion keeps the frame count, so
+/// the caller's bookkeeping stays valid, and none loses a bit of the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleConversion {
+    /// The device takes the stream format as is.
+    None,
+    /// S16_LE stream, S32_LE device: `value << 16`.
+    S16ToS32,
+    /// S16_LE stream, device that takes neither S16_LE nor S32_LE but
+    /// S24_LE (24 bits right-justified in 4 bytes): `value << 8`.
+    S16ToS24,
+    /// S32_LE stream (24-bit audio), S24_LE device: `value >> 8`,
+    /// bit-perfect for 24-bit sources.
+    S32ToS24,
+}
+
+impl SampleConversion {
+    fn apply(self, data: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            SampleConversion::None => None,
+            SampleConversion::S16ToS32 => Some(pad_s16_to_s32(data)),
+            SampleConversion::S16ToS24 => Some(widen_s16_to_s24(data)),
+            SampleConversion::S32ToS24 => Some(narrow_s32_to_s24(data)),
+        }
+    }
+}
+
+/// The ALSA format to open the device with for a stream in `requested`, and
+/// the conversion it needs. `takes` says whether the device accepts a format.
+///
+/// A raw `hw:` device takes only what the DAC supports. 16-bit audio falls
+/// back to S32_LE, then to S24_LE; 24-bit audio (carried as S32_LE) falls back
+/// to S24_LE. `Err` when the device takes none of them: the caller must then
+/// refuse the stream (`FormatReject`), not accept it and drop the audio.
+fn choose_device_format(
+    requested: alsa::pcm::Format,
+    takes: impl Fn(alsa::pcm::Format) -> bool,
+) -> Result<(alsa::pcm::Format, SampleConversion), String> {
+    use alsa::pcm::Format;
+    let candidates: &[(Format, SampleConversion)] = match requested {
+        Format::S16LE => &[
+            (Format::S16LE, SampleConversion::None),
+            (Format::S32LE, SampleConversion::S16ToS32),
+            (Format::S24LE, SampleConversion::S16ToS24),
+        ],
+        Format::S32LE => &[
+            (Format::S32LE, SampleConversion::None),
+            (Format::S24LE, SampleConversion::S32ToS24),
+        ],
+        other => return Ok((other, SampleConversion::None)),
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|(fmt, _)| takes(*fmt))
+        .ok_or_else(|| {
+            let tried: Vec<String> = candidates.iter().map(|(f, _)| format!("{f:?}")).collect();
+            format!("device takes none of {}", tried.join(", "))
+        })
 }
 
 fn alsa_errno(e: &alsa::Error) -> i32 {
@@ -753,16 +811,8 @@ impl PcmDevice for AlsaPcm {
     fn write(&mut self, data: &[u8]) -> Result<usize, DeviceError> {
         // Same frame count either way: the caller's bookkeeping, in S16_LE
         // frames, stays valid.
-        let converted;
-        let data = if self.widen_s16 {
-            converted = pad_s16_to_s32(data);
-            &converted[..]
-        } else if self.narrow_s32 {
-            converted = narrow_s32_to_s24(data);
-            &converted[..]
-        } else {
-            data
-        };
+        let converted = self.conversion.apply(data);
+        let data = converted.as_deref().unwrap_or(data);
         let mut interrupted = 0;
         loop {
             match self.pcm.io_bytes().writei(data) {
@@ -823,36 +873,24 @@ fn open_alsa_device(p: &DeviceParams) -> Result<Box<dyn PcmDevice>, String> {
     use alsa::pcm::{Access, HwParams};
     use alsa::{Direction, PCM, ValueOr};
 
-    let mut fmt = alsa_format(p.format).ok_or_else(|| format!("unknown ALSA format {}", p.format))?;
-    let mut widen_s16 = false;
-    let mut narrow_s32 = false;
+    let requested =
+        alsa_format(p.format).ok_or_else(|| format!("unknown ALSA format {}", p.format))?;
+    let conversion;
     let err = |what: &str, e: alsa::Error| format!("{}: {what}: {e}", p.device);
     let pcm = PCM::new(&p.device, Direction::Playback, false).map_err(|e| err("open", e))?;
     {
         let hwp = HwParams::any(&pcm).map_err(|e| err("hw params", e))?;
         hwp.set_access(Access::RWInterleaved)
             .map_err(|e| err("access", e))?;
-        // A hw: device takes only the formats the DAC supports, and many
-        // (e.g. Chord USB DACs) take no S16_LE: play 16-bit as S32_LE then,
-        // padded on write, instead of failing.
-        if fmt == alsa::pcm::Format::S16LE
-            && hwp.test_format(fmt).is_err()
-            && hwp.test_format(alsa::pcm::Format::S32LE).is_ok()
-        {
-            fmt = alsa::pcm::Format::S32LE;
-            widen_s16 = true;
-            info!(device = %p.device, "device takes no S16_LE, playing 16-bit as S32_LE");
-        }
-        // 24-bit audio comes as S32_LE, which I2S/S/PDIF HATs (e.g. the WM8804
-        // on an Allo DigiOne) don't take: play it as S24_LE then, shifted down
-        // on write.
-        if fmt == alsa::pcm::Format::S32LE
-            && hwp.test_format(fmt).is_err()
-            && hwp.test_format(alsa::pcm::Format::S24LE).is_ok()
-        {
-            fmt = alsa::pcm::Format::S24LE;
-            narrow_s32 = true;
-            info!(device = %p.device, "device takes no S32_LE, playing as S24_LE");
+        // A hw: device takes only the formats the DAC supports: many USB DACs
+        // (e.g. Chord) take no S16_LE, I2S/S/PDIF HATs (e.g. the WM8804 on an
+        // Allo DigiOne) no S32_LE, and some take S24_LE only. Pick a format the
+        // device takes and convert on write, instead of failing.
+        let (fmt, conv) = choose_device_format(requested, |f| hwp.test_format(f).is_ok())
+            .map_err(|e| format!("{}: {}: {e}", p.device, p.format))?;
+        conversion = conv;
+        if conversion != SampleConversion::None {
+            info!(device = %p.device, stream_format = p.format, device_format = ?fmt, ?conversion, "device does not take the stream format, converting on write");
         }
         hwp.set_format(fmt).map_err(|e| err(p.format, e))?;
         hwp.set_channels(p.channels as u32)
@@ -888,12 +926,10 @@ fn open_alsa_device(p: &DeviceParams) -> Result<Box<dyn PcmDevice>, String> {
     // requested buffer (#7).
     info!(
         device = %p.device,
-        format = if widen_s16 {
-            "S32_LE"
-        } else if narrow_s32 {
-            "S24_LE"
-        } else {
-            p.format
+        format = match conversion {
+            SampleConversion::None => p.format,
+            SampleConversion::S16ToS32 => "S32_LE",
+            SampleConversion::S16ToS24 | SampleConversion::S32ToS24 => "S24_LE",
         },
         rate,
         channels = p.channels,
@@ -902,11 +938,7 @@ fn open_alsa_device(p: &DeviceParams) -> Result<Box<dyn PcmDevice>, String> {
         buffer_ms = if rate > 0 { buffer as u64 * 1000 / rate as u64 } else { 0 },
         "ALSA device opened"
     );
-    Ok(Box::new(AlsaPcm {
-        pcm,
-        widen_s16,
-        narrow_s32,
-    }))
+    Ok(Box::new(AlsaPcm { pcm, conversion }))
 }
 
 /// Device format for decoded FLAC. Same choice as the former ffmpeg pipe:
@@ -958,6 +990,18 @@ fn pad_s16_to_s32(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * 2);
     for chunk in data.as_chunks::<2>().0 {
         out.extend_from_slice(&[0x00, 0x00, chunk[0], chunk[1]]);
+    }
+    out
+}
+
+/// S16_LE samples → S24_LE in 4 bytes (`value << 8`): the 16 significant bits
+/// in the middle bytes, the low byte zero, the high byte the sign extension.
+/// Bit-perfect, like `pad_s16_to_s32`.
+fn widen_s16_to_s24(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * 2);
+    for chunk in data.as_chunks::<2>().0 {
+        let sign = if chunk[1] & 0x80 != 0 { 0xFF } else { 0x00 };
+        out.extend_from_slice(&[0x00, chunk[0], chunk[1], sign]);
     }
     out
 }
@@ -1838,6 +1882,93 @@ mod tests {
             out,
             vec![4, 3, 2, 1],
             "les deux octets en trop disparaissent"
+        );
+    }
+
+    // -- device format fallbacks --
+
+    /// What a fake device takes, for `choose_device_format`.
+    fn takes(formats: &'static [alsa::pcm::Format]) -> impl Fn(alsa::pcm::Format) -> bool {
+        move |f| formats.contains(&f)
+    }
+
+    #[test]
+    fn sixteen_bit_falls_back_to_s32_then_to_s24() {
+        use alsa::pcm::Format::{S16LE, S24LE, S32LE};
+        assert_eq!(
+            choose_device_format(S16LE, takes(&[S16LE, S32LE, S24LE])),
+            Ok((S16LE, SampleConversion::None))
+        );
+        assert_eq!(
+            choose_device_format(S16LE, takes(&[S32LE, S24LE])),
+            Ok((S32LE, SampleConversion::S16ToS32)),
+            "S32_LE first: the existing fallback is kept"
+        );
+        assert_eq!(
+            choose_device_format(S16LE, takes(&[S24LE])),
+            Ok((S24LE, SampleConversion::S16ToS24)),
+            "a DAC that takes S24_LE only plays 16-bit"
+        );
+    }
+
+    #[test]
+    fn twenty_four_bit_falls_back_to_s24() {
+        use alsa::pcm::Format::{S16LE, S24LE, S32LE};
+        assert_eq!(
+            choose_device_format(S32LE, takes(&[S32LE])),
+            Ok((S32LE, SampleConversion::None))
+        );
+        assert_eq!(
+            choose_device_format(S32LE, takes(&[S16LE, S24LE])),
+            Ok((S24LE, SampleConversion::S32ToS24))
+        );
+    }
+
+    #[test]
+    fn a_device_that_takes_none_of_the_fallbacks_is_an_error() {
+        use alsa::pcm::Format::{FloatLE, S16LE, S32LE};
+        let err = choose_device_format(S16LE, takes(&[FloatLE])).unwrap_err();
+        assert!(
+            err.contains("S16LE") && err.contains("S32LE") && err.contains("S24LE"),
+            "{err}"
+        );
+        assert!(
+            choose_device_format(S32LE, takes(&[S16LE])).is_err(),
+            "24-bit never narrowed to 16"
+        );
+    }
+
+    #[test]
+    fn s16_to_s24_is_source_shifted_left_8_in_four_bytes() {
+        for &(b, v16) in &[
+            ([0x01u8, 0x00], 1i32),
+            ([0xFF, 0xFF], -1i32),
+            ([0xFF, 0x7F], i16::MAX as i32),
+            ([0x00, 0x80], i16::MIN as i32),
+            ([0x34, 0x12], 0x1234i32),
+        ] {
+            let out = widen_s16_to_s24(&b);
+            assert_eq!(out.len(), 4);
+            let got = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+            assert_eq!(got, v16 << 8, "src {b:?}");
+            // S24_LE: the 24 significant bits in the low bytes, the high
+            // byte only sign extension.
+            assert_eq!(got >> 23, if v16 < 0 { -1 } else { 0 }, "src {b:?}");
+        }
+        assert_eq!(widen_s16_to_s24(&[0u8; 8]), vec![0u8; 16]);
+        assert_eq!(
+            widen_s16_to_s24(&[0x01, 0x00, 0x02]).len(),
+            4,
+            "a trailing half sample is dropped"
+        );
+    }
+
+    #[test]
+    fn s16_to_s24_written_through_the_conversion() {
+        assert_eq!(SampleConversion::None.apply(&[1, 2]), None);
+        assert_eq!(
+            SampleConversion::S16ToS24.apply(&[0x34, 0x12, 0x00, 0x80]),
+            Some(vec![0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x80, 0xFF])
         );
     }
 
