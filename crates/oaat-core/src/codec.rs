@@ -4,6 +4,11 @@ use bytes::{Buf, BytesMut};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
 
+/// How an HTTP request or response starts. Read as a frame length, any of
+/// these is far above `MAX_FRAME_SIZE` (an ASCII capital letter first), so
+/// they cannot be mistaken for a real frame.
+const HTTP_PREFIXES: &[&[u8; 4]] = &[b"GET ", b"POST", b"HEAD", b"PUT ", b"OPTI", b"DELE", b"PATC", b"CONN", b"HTTP"];
+
 pub struct FrameCodec {
     buf: BytesMut,
 }
@@ -27,6 +32,9 @@ impl FrameCodec {
         let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
 
         if len > MAX_FRAME_SIZE {
+            if HTTP_PREFIXES.iter().any(|p| self.buf[..4] == p[..]) {
+                return Err(OaatError::HttpOnControlPort);
+            }
             return Err(OaatError::MessageTooLarge(len));
         }
 
@@ -104,5 +112,38 @@ mod tests {
             }
         }
         assert!(codec.decode_next().unwrap().is_none());
+    }
+
+    /// Forum 3217: a browser pointed at the control port (9740) was logged
+    /// as "message too large: 1195725856 bytes" (0x47455420 = "GET ").
+    #[test]
+    fn une_requete_http_est_reconnue_et_non_prise_pour_une_trame_geante() {
+        for req in [
+            &b"GET / HTTP/1.1\r\nHost: bridge:9740\r\n\r\n"[..],
+            b"POST /api/release HTTP/1.1\r\n\r\n",
+            b"HEAD / HTTP/1.1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\n",
+        ] {
+            let mut codec = FrameCodec::new();
+            codec.feed(req);
+            let err = codec.decode_next().unwrap_err();
+            assert!(
+                matches!(err, OaatError::HttpOnControlPort),
+                "{:?}: {err}",
+                String::from_utf8_lossy(&req[..4])
+            );
+            assert!(err.to_string().contains("9741"), "{err}");
+        }
+    }
+
+    /// A genuinely oversized binary frame is still reported as such.
+    #[test]
+    fn une_trame_binaire_trop_grande_reste_message_too_large() {
+        let mut codec = FrameCodec::new();
+        codec.feed(&[0x7f, 0, 0, 0, b'{']);
+        assert!(matches!(
+            codec.decode_next(),
+            Err(OaatError::MessageTooLarge(0x7f00_0000))
+        ));
     }
 }

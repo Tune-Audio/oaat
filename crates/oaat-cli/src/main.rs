@@ -269,13 +269,24 @@ async fn run(cli: Cli) {
             });
             let ep_port = port.unwrap_or(file_config.endpoint.port);
 
-            // Audio device: CLI > config > auto-detect USB DAC
-            let ep_audio_device = audio_device.or(file_config.endpoint.audio_device).or_else(|| {
-                #[cfg(not(target_os = "linux"))]
-                { CpalOutput::auto_detect_usb_dac() }
-                #[cfg(target_os = "linux")]
-                { AlsaDirectOutput::auto_detect_usb_dac() }
-            });
+            // Audio device: CLI > config > auto-detect, on the [dac] card
+            // first so that sound and hardware volume share a card.
+            let dac_card = file_config.dac.card.as_ref().map(ToString::to_string);
+            let (ep_audio_device, device_source) = select_audio_device(
+                audio_device,
+                file_config.endpoint.audio_device.clone(),
+                || {
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = &dac_card;
+                        CpalOutput::auto_detect_usb_dac()
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        AlsaDirectOutput::auto_detect_dac(dac_card.as_deref())
+                    }
+                },
+            );
 
             let ep_tls = tls || file_config.endpoint.tls;
             let ep_web_port = web_port.unwrap_or(file_config.web_ui.port);
@@ -289,6 +300,7 @@ async fn run(cli: Cli) {
                 file_config.endpoint.id.clone(),
                 ep_port,
                 ep_audio_device,
+                device_source,
                 daemon,
                 ep_tls,
                 &file_config.capabilities,
@@ -330,6 +342,33 @@ async fn run(cli: Cli) {
     }
 }
 
+/// Where the endpoint's audio device comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceSource {
+    /// `--audio-device` or `[endpoint] audio_device`.
+    Configured,
+    /// Neither: found by the auto-detection.
+    AutoDetected,
+    /// Neither, and nothing detected: the system default device.
+    SystemDefault,
+}
+
+/// The audio device: CLI, else config file, else `detect()`; with where it
+/// comes from, so that the logs do not call a detected device configured.
+fn select_audio_device(
+    cli: Option<String>,
+    file: Option<String>,
+    detect: impl FnOnce() -> Option<String>,
+) -> (Option<String>, DeviceSource) {
+    if let Some(dev) = cli.or(file) {
+        return (Some(dev), DeviceSource::Configured);
+    }
+    match detect() {
+        Some(dev) => (Some(dev), DeviceSource::AutoDetected),
+        None => (None, DeviceSource::SystemDefault),
+    }
+}
+
 fn load_or_create_endpoint_id(name: &str) -> String {
     let slug: String = name
         .chars()
@@ -360,6 +399,7 @@ async fn run_endpoint(
     fixed_id: Option<String>,
     port: u16,
     audio_device: Option<String>,
+    device_source: DeviceSource,
     daemon: bool,
     tls: bool,
     caps_config: &config::CapabilitiesSection,
@@ -394,8 +434,14 @@ async fn run_endpoint(
         #[cfg(not(target_os = "linux"))]
         let default_name = CpalOutput::default_device_name().unwrap_or_else(|| "(none)".into());
         info!(default = %default_name, "audio_device_default");
-        if let Some(ref pref) = audio_device {
-            info!(preferred = %pref, "audio_device_configured");
+        // Configured (CLI or config file) or auto-detected: an
+        // auto-detected device was logged as configured (forum 3217).
+        match (audio_device.as_deref(), device_source) {
+            (Some(dev), DeviceSource::Configured) => {
+                info!(preferred = %dev, "audio_device_configured")
+            }
+            (Some(dev), _) => info!(device = %dev, "audio_device_auto_detected (not configured)"),
+            (None, _) => info!("audio_device not configured, none detected: ALSA default device"),
         }
     }
 
@@ -548,7 +594,11 @@ async fn run_endpoint(
             println!("  Web UI: http://localhost:{web_ui_port}");
         }
         if let Some(ref dev) = audio_device {
-            println!("  Audio device: {dev}");
+            if device_source == DeviceSource::AutoDetected {
+                println!("  Audio device: {dev} (auto-detected)");
+            } else {
+                println!("  Audio device: {dev}");
+            }
         } else {
             println!("  Audio device: auto-detect");
         }
@@ -639,7 +689,25 @@ async fn run_endpoint(
     // Initialize hardware DAC mixer (Linux only)
     #[cfg(target_os = "linux")]
     let alsa_mixer = if dac_config.hardware_volume {
-        let mixer = oaat_endpoint::AlsaMixer::new(dac_config.card);
+        // [dac] card, or the card of the audio device (forum 3217: card 0
+        // whatever the output, so the volume acted on another card).
+        let mixer_card = dac_config.mixer_card(
+            current_audio_device
+                .as_deref()
+                .and_then(oaat_endpoint::alsa_direct::card_of_device),
+        );
+        if let Some(dev) = current_audio_device.as_deref()
+            && AlsaDirectOutput::plays_on_another_card(dev, &mixer_card)
+        {
+            warn!(
+                output = %dev,
+                mixer_card = %mixer_card,
+                "audio output and hardware volume are on different cards: the volume \
+                 will not act on what plays; set [dac] card to the output's card, \
+                 or [endpoint] audio_device to the DAC's"
+            );
+        }
+        let mixer = oaat_endpoint::AlsaMixer::for_card(&mixer_card);
         mixer.init(dac_config.fir_filter.as_deref());
         Some(mixer)
     } else {
@@ -666,6 +734,24 @@ async fn run_endpoint(
             // intervals in a row, adding tens of ms of start skew.
             biased;
 
+            // Signals first: with `biased`, a busy packet stream polled
+            // before them could starve them.
+            _ = &mut sigint => {
+                info!("Tune Bridge shutting down gracefully");
+                audio.stop();
+                mdns_keepalive.stop();
+                let _ = mdns.shutdown();
+                remove_pid_file();
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("Tune Bridge shutting down gracefully (SIGTERM)");
+                audio.stop();
+                mdns_keepalive.stop();
+                let _ = mdns.shutdown();
+                remove_pid_file();
+                break;
+            }
             // PTS-scheduled playback start: fires at the local instant the
             // first packet's PTS maps to, so all endpoints of a zone start
             // on the same controller-clock tick.
@@ -710,8 +796,11 @@ async fn run_endpoint(
                     } else {
                         0
                     };
+                    // try_send: a report can be dropped, the loop must never
+                    // wait on it. Awaiting a full control channel blocked
+                    // this loop for good, SIGTERM included (forum 3217).
                     let _ = ctrl_tx
-                        .send(oaat_core::Message::StreamStats(oaat_core::message::StreamStats {
+                        .try_send(oaat_core::Message::StreamStats(oaat_core::message::StreamStats {
                             stream_id: current_stream_id.clone(),
                             buffer_frames: audio.buffer_level() as u64,
                             drift_us,
@@ -721,8 +810,7 @@ async fn run_endpoint(
                             packets_recovered: recovered,
                             bit_perfect: audio.bit_perfect_path(),
                             underruns: audio.underrun_count(),
-                        }))
-                        .await;
+                        }));
                 }
                 if started && let (Some(t), Some(frames)) = (tracker.as_ref(), audio.content_position()) {
                     let now = if tracker_is_controller_domain {
@@ -1208,6 +1296,14 @@ async fn run_endpoint(
                         audio.stop();
                         connected = false;
                         released = false;
+                        // The stream ended with the session: no more health
+                        // reports or drift servo for it.
+                        armed = false;
+                        started = false;
+                        start_deadline = None;
+                        tracker = None;
+                        last_drift = 0;
+                        current_stream_id.clear();
                         if output_in_use {
                             output_in_use = false;
                             hooks.fire("stop");
@@ -1271,22 +1367,6 @@ async fn run_endpoint(
                 status_handle.update(|s| {
                     s.current_device = new_device;
                 }).await;
-            }
-            _ = &mut sigint => {
-                info!("Tune Bridge shutting down gracefully");
-                audio.stop();
-                mdns_keepalive.stop();
-                let _ = mdns.shutdown();
-                remove_pid_file();
-                break;
-            }
-            _ = sigterm.recv() => {
-                info!("Tune Bridge shutting down gracefully (SIGTERM)");
-                audio.stop();
-                mdns_keepalive.stop();
-                let _ = mdns.shutdown();
-                remove_pid_file();
-                break;
             }
         }
     }
@@ -2035,4 +2115,32 @@ fn run_discover(timeout: u64) {
     }
 
     let _ = discovery.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Forum 3217: an auto-detected device was logged as
+    /// `audio_device_configured`.
+    #[test]
+    fn un_peripherique_detecte_n_est_pas_dit_configure() {
+        let detected = || Some("plughw:CARD=Audio,DEV=0".to_string());
+        assert_eq!(
+            select_audio_device(None, None, detected),
+            (Some("plughw:CARD=Audio,DEV=0".into()), DeviceSource::AutoDetected)
+        );
+        assert_eq!(
+            select_audio_device(None, Some("hw:4,0".into()), || panic!("no detection")),
+            (Some("hw:4,0".into()), DeviceSource::Configured)
+        );
+        assert_eq!(
+            select_audio_device(Some("hw:1,0".into()), Some("hw:4,0".into()), || None),
+            (Some("hw:1,0".into()), DeviceSource::Configured)
+        );
+        assert_eq!(
+            select_audio_device(None, None, || None),
+            (None, DeviceSource::SystemDefault)
+        );
+    }
 }

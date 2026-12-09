@@ -20,6 +20,12 @@ use tracing::info;
 /// # dsd = false
 /// # flac = false
 ///
+/// # Hardware volume through the DAC's ALSA mixer
+/// [dac]
+/// # hardware_volume = true
+/// # card = "P15N2"   # card ID or index; default: the card of audio_device.
+///                    # Without audio_device, the DAC is looked for on this card.
+///
 /// [logging]
 /// level = "info"
 ///
@@ -154,12 +160,45 @@ impl Default for CapabilitiesSection {
 pub struct DacSection {
     /// Use ALSA hardware volume control instead of software volume.
     pub hardware_volume: bool,
-    /// ALSA card number for mixer commands.
-    pub card: u32,
+    /// ALSA card for mixer commands: an index (`card = 1`) or a card ID
+    /// (`card = "P15N2"`, stable across reboots). Unset: the card of the
+    /// audio device. Without `audio_device`, the DAC is looked for on this
+    /// card first.
+    pub card: Option<DacCard>,
     /// FIR filter type (ESS 9038 DACs).
     /// Options: "brick wall", "corrected minimum phase fast", "minimum phase slow",
     ///          "minimum phase fast", "linear phase slow", "linear phase fast", "apodizing fast"
     pub fir_filter: Option<String>,
+}
+
+/// `[dac] card`: an ALSA card index or card ID.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum DacCard {
+    Index(u32),
+    Name(String),
+}
+
+impl std::fmt::Display for DacCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DacCard::Index(i) => write!(f, "{i}"),
+            DacCard::Name(n) => f.write_str(n.trim()),
+        }
+    }
+}
+
+impl DacSection {
+    /// The card the hardware volume drives, as `amixer -c` takes it:
+    /// `[dac] card` when set, otherwise the card of the audio device
+    /// (`output_card`), otherwise card 0 as before.
+    pub fn mixer_card(&self, output_card: Option<String>) -> String {
+        self.card
+            .as_ref()
+            .map(DacCard::to_string)
+            .or(output_card)
+            .unwrap_or_else(|| "0".into())
+    }
 }
 
 impl Default for LoggingSection {
@@ -316,6 +355,30 @@ on_start = "/opt/state start"
             toml::from_str("[web_ui]\ncontrol_token = 'test-secret'").unwrap();
         assert_eq!(cfg.web_ui.control_token.as_deref(), Some("test-secret"));
         assert!(!format!("{cfg:?}").contains("test-secret"));
+    }
+
+    /// Forum 3217: `card = "P15N2"` was refused ("invalid type: string").
+    #[test]
+    fn dac_card_accepte_un_numero_ou_un_nom_de_carte() {
+        let cfg: EndpointFileConfig =
+            toml::from_str("[dac]\nhardware_volume = true\ncard = 2\n").unwrap();
+        assert_eq!(cfg.dac.card, Some(DacCard::Index(2)));
+        assert_eq!(cfg.dac.mixer_card(Some("P15N2".into())), "2");
+
+        let cfg: EndpointFileConfig =
+            toml::from_str("[dac]\nhardware_volume = true\ncard = \"P15N2\"\n").unwrap();
+        assert_eq!(cfg.dac.card, Some(DacCard::Name("P15N2".into())));
+        assert_eq!(cfg.dac.mixer_card(None), "P15N2");
+    }
+
+    /// Without `[dac] card`, the mixer follows the audio device instead of
+    /// staying on card 0.
+    #[test]
+    fn sans_dac_card_le_mixeur_suit_la_carte_de_sortie() {
+        let cfg: EndpointFileConfig = toml::from_str("[dac]\nhardware_volume = true\n").unwrap();
+        assert_eq!(cfg.dac.card, None);
+        assert_eq!(cfg.dac.mixer_card(Some("P15N2".into())), "P15N2");
+        assert_eq!(cfg.dac.mixer_card(None), "0");
     }
 
     #[test]
