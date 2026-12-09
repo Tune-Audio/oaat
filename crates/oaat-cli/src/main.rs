@@ -431,8 +431,26 @@ async fn run_endpoint(
         None
     };
 
+    // Highest PCM rate announced: the configured one always wins; unset, the
+    // hw: device's highest standard rate, probed once here, and 192 kHz
+    // when it cannot be probed (forum 2730: a 768 kHz DAC was capped at
+    // 192 kHz).
+    let pcm_max_rate = match caps_config.pcm_max_rate {
+        Some(rate) => {
+            info!(pcm_max_rate = rate, "PCM max rate from configuration");
+            rate
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            let probed = AlsaDirectOutput::pcm_max_rate(audio_device.as_deref());
+            #[cfg(not(target_os = "linux"))]
+            let probed: Option<u32> = None;
+            probed.unwrap_or(config::DEFAULT_PCM_MAX_RATE)
+        }
+    };
+
     let capabilities = EndpointCapabilities {
-        pcm_max_rate: caps_config.pcm_max_rate,
+        pcm_max_rate,
         pcm_max_bits: caps_config.pcm_max_bits,
         dsd_max_rate: dsd_max,
         channels_max: caps_config.channels_max,
@@ -444,7 +462,7 @@ async fn run_endpoint(
 
     // Build mDNS capabilities string
     let mdns_caps = oaat_core::capability::Capabilities {
-        pcm_max_rate_khz: caps_config.pcm_max_rate / 1000,
+        pcm_max_rate_khz: pcm_max_rate / 1000,
         pcm_max_bits: caps_config.pcm_max_bits,
         dsd_max_multiplier: dsd_max,
         flac: caps_config.flac,
