@@ -59,6 +59,26 @@ Le Raspberry Pi est le compagnon idéal :
 
 > **Note** : Le RPi 3B+ est limité à 192 kHz par son bus I2S. Pour le hi-res au-delà (352.8 / 384 kHz), préférez le RPi 4.
 
+### Raspberry Pi Zero W et OS 32 bits
+
+OAAT publie aussi des binaires 32 bits : `arm-unknown-linux-gnueabihf` (ARMv6 : Pi Zero, Zero W, Pi 1) et `armv7-unknown-linux-gnueabihf` (Pi 2, et Pi 3 ou plus récent sous un OS 32 bits). Le script d'installation choisit le bon d'après `uname -m` (`armv6l`, `armv7l`, `aarch64`).
+
+Pour un **Pi Zero W** :
+
+- **OS** : Raspberry Pi OS Lite **(32-bit)**. La version 64 bits ne fonctionne pas sur l'ARMv6 du Zero W.
+- **Limites** : un seul cœur et 512 Mo de RAM. Le Zero W n'a pas d'Ethernet : il passe par le Wi-Fi 2,4 GHz.
+- **Interface web** : si la carte peine, coupez la page d'état dans `/opt/oaat/endpoint.toml`, puis redémarrez le service (`sudo systemctl restart oaat-endpoint`) :
+
+  ```toml
+  [web_ui]
+  enabled = false
+  ```
+
+- **Mémoire d'échange** : prévoyez-en. Le script crée un fichier d'échange de 1 Go quand la RAM est inférieure à 1,5 Go ; gardez-le.
+- **Compilation sur la carte** : elle ne sert qu'en repli, si aucun binaire publié ne convient. Sur un seul cœur, comptez plusieurs heures, et la mémoire d'échange est indispensable.
+
+> **Note** : cette configuration n'a pas encore été essayée sur un vrai Pi Zero W.
+
 ### Le DAC I2S (HAT)
 
 OAAT supporte tous les DAC I2S compatibles Raspberry Pi. Voici les plus courants :
@@ -95,7 +115,7 @@ OAAT supporte tous les DAC I2S compatibles Raspberry Pi. Voici les plus courants
 
 1. Ouvrir **Raspberry Pi Imager**
 2. **Choisir l'appareil** : Raspberry Pi 3 ou 4 selon votre modèle
-3. **Choisir l'OS** : `Raspberry Pi OS (other)` → **Raspberry Pi OS Lite (64-bit)**
+3. **Choisir l'OS** : `Raspberry Pi OS (other)` → **Raspberry Pi OS Lite (64-bit)** (ou **Lite (32-bit)** pour un Pi Zero, Zero W, 1 ou 2)
    - Pas besoin du Desktop, on veut un système minimal
 4. **Choisir le stockage** : votre carte microSD
 5. **Avant de flasher**, cliquer sur l'engrenage (⚙️) pour configurer :
@@ -141,13 +161,13 @@ curl -sL https://raw.githubusercontent.com/renesenses/oaat/main/dist/rpi/setup.s
 
 Le script vous demande de choisir votre DAC, puis :
 
-1. Installe les dépendances système (ALSA, outils de build)
+1. Installe les dépendances système (ALSA)
 2. Configure l'overlay du DAC dans `/boot/config.txt`
 3. Configure ALSA (`/etc/asound.conf`)
-4. Installe Rust et compile OAAT depuis les sources
+4. Télécharge le binaire publié pour l'architecture de la carte ; s'il n'y en a pas, ou s'il ne démarre pas, installe Rust et compile OAAT depuis les sources (`--build-from-source` force la compilation)
 5. Installe le service systemd
 
-**Temps de compilation** :
+**Temps de compilation** (seulement quand le script compile sur la carte) :
 - RPi 4 : **~8 minutes** en `--release`
 - RPi 3B+ : **~20 minutes** en `--release`
 
