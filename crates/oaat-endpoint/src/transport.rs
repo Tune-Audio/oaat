@@ -154,6 +154,10 @@ impl EndpointTransport {
                 }
             };
             info!(%peer, tls = config.tls, "controller connected");
+            // Detect a controller that vanished without closing (powered
+            // off, network cut): without keepalive the session would wait on
+            // it forever and the endpoint would stay unreachable for others.
+            set_tcp_keepalive(&stream);
 
             // Wrap in TLS if configured
             #[cfg(feature = "tls")]
@@ -180,6 +184,7 @@ impl EndpointTransport {
                             .await
                         {
                             warn!(%peer, error = %e, "session ended");
+                            let _ = event_tx.send(EndpointEvent::Disconnected).await;
                         }
                         info!("waiting for next controller connection...");
                         continue;
@@ -213,7 +218,12 @@ impl EndpointTransport {
                 .await
             {
                 Ok(()) => info!(%peer, "session ended normally"),
-                Err(e) => warn!(%peer, error = %e, "session ended with error"),
+                Err(e) => {
+                    warn!(%peer, error = %e, "session ended with error");
+                    // The Ok path already reported it; an error exit must too,
+                    // or the application keeps a stream it thinks is live.
+                    let _ = event_tx.send(EndpointEvent::Disconnected).await;
+                }
             }
             info!("transport loop: back to accept, event_tx alive");
         }
@@ -304,22 +314,42 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
         let mut codec = FrameCodec::new();
         let mut read_buf = [0u8; 8192];
 
-        // Phase 1: wait for Hello
-        let hello = loop {
-            let n = reader.read(&mut read_buf).await?;
-            if n == 0 {
-                let _ = event_tx.send(EndpointEvent::Disconnected).await;
-                return Ok(());
-            }
-            codec.feed(&read_buf[..n]);
-            if let Some(msg) = codec.decode_next()? {
-                match msg {
-                    Message::Hello(h) => break h,
-                    _ => {
-                        warn!("expected Hello, got {:?}", std::mem::discriminant(&msg));
-                        continue;
+        // Phase 1: wait for Hello. Bounded: a connection that never says
+        // hello (a probe, a half-open socket, a controller that died right
+        // after connecting) must not hold the single session slot forever.
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, async {
+            loop {
+                let n = reader.read(&mut read_buf).await?;
+                if n == 0 {
+                    return Ok::<Option<Hello>, OaatError>(None);
+                }
+                codec.feed(&read_buf[..n]);
+                while let Some(msg) = codec.decode_next()? {
+                    match msg {
+                        Message::Hello(h) => return Ok(Some(h)),
+                        _ => {
+                            warn!("expected Hello, got {:?}", std::mem::discriminant(&msg));
+                        }
                     }
                 }
+            }
+        })
+        .await;
+        let hello = match hello {
+            Ok(Ok(Some(h))) => h,
+            // Closed before saying hello: nothing was reported to the
+            // application, nothing to undo.
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                warn!(
+                    timeout_s = HELLO_TIMEOUT.as_secs(),
+                    "no hello from controller, closing"
+                );
+                return Err(OaatError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no hello received",
+                )));
             }
         };
 
@@ -359,6 +389,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
             controller = %hello.controller_name,
             "handshake complete"
         );
+
+        // Messages the application queued while no session was running
+        // (stream_stats of the previous stream…) belong to the previous
+        // controller: don't replay them to this one.
+        while control_rx.try_recv().is_ok() {}
 
         // Spawn clock sync loop: responds to controller-initiated exchanges
         // AND runs our own endpoint-initiated exchanges (RFC §6.2) against the
@@ -796,6 +831,38 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> E
             }
         }
     }
+}
+
+/// How long a fresh connection may take to send its Hello.
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// TCP keepalive on the control connection: a peer that disappeared without
+/// closing is detected in about KEEPIDLE + KEEPINTVL × KEEPCNT = 16 s instead
+/// of the system default (over 2 hours on Linux).
+fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                &value as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        let ok = set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1) == 0
+            && set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10) == 0
+            && set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 2) == 0
+            && set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3) == 0;
+        if !ok {
+            warn!(error = %std::io::Error::last_os_error(), "could not enable TCP keepalive");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
 }
 
 /// Decide whether to accept, counter-propose, or reject a format proposal.
