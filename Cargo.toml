@@ -9,6 +9,8 @@ members = [
     "crates/oaat-ffi",
     "tests",
 ]
+# Patched copy of cpal, used through [patch.crates-io] below, not a member.
+exclude = ["vendor/cpal-0.15.3"]
 
 [workspace.package]
 version = "0.2.9"
@@ -42,3 +44,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 rcgen = "0.13"
 sha2 = "0.10"
+
+# cpal 0.15.3 with a one-line macOS fix (see vendor/cpal-0.15.3/TUNE-PATCH.md):
+# output-only devices that are not the system default (USB DACs, built-in
+# speakers, displays) were silently missing from `output_devices()`.
+# Remove when moving to cpal 0.17.
+[patch.crates-io]
+cpal = { path = "vendor/cpal-0.15.3" }
