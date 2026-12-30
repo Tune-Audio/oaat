@@ -181,6 +181,27 @@ pub struct CpalOutput {
     flac_stream: Option<crate::flac_decoder::FlacStreamDecoder>,
 }
 
+/// Index-free device choice by name: an exact match wins over a
+/// case-insensitive substring match, which keeps the first device listed.
+fn pick_device_by_name<D: Clone>(
+    devices: &[D],
+    name: &str,
+    name_of: impl Fn(&D) -> Option<String>,
+) -> Option<D> {
+    let wanted = name.to_lowercase();
+    devices
+        .iter()
+        .find(|d| name_of(d).as_deref() == Some(name))
+        .or_else(|| {
+            devices.iter().find(|d| {
+                name_of(d)
+                    .map(|n| n.to_lowercase().contains(&wanted))
+                    .unwrap_or(false)
+            })
+        })
+        .cloned()
+}
+
 impl CpalOutput {
     pub fn list_devices() -> Vec<String> {
         let host = cpal::default_host();
@@ -258,11 +279,10 @@ impl CpalOutput {
 
         let host = cpal::default_host();
         let device = if let Some(name) = device_name {
-            let found = host.output_devices()?.find(|d| {
-                d.name()
-                    .map(|n| n.to_lowercase().contains(&name.to_lowercase()))
-                    .unwrap_or(false)
-            });
+            // Exact name first: "S2722DZ" must not pick "DELL S2722DZ" listed
+            // before it. Then the historical case-insensitive "contains".
+            let devices: Vec<cpal::Device> = host.output_devices()?.collect();
+            let found = pick_device_by_name(&devices, name, |d| d.name().ok());
             match found {
                 Some(d) => {
                     info!(
@@ -791,6 +811,28 @@ fn dsd_to_f32(data: &[u8], rate_multiplier: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exact_device_name_wins_over_substring() {
+        let devices = vec![
+            "DELL S2722DZ".to_string(),
+            "S2722DZ".to_string(),
+            "xCORE USB Audio 2.0 ".to_string(),
+        ];
+        let pick = |n: &str| pick_device_by_name(&devices, n, |d| Some(d.clone()));
+        assert_eq!(pick("S2722DZ").as_deref(), Some("S2722DZ"));
+        assert_eq!(pick("DELL S2722DZ").as_deref(), Some("DELL S2722DZ"));
+        // Trailing space kept: exact match.
+        assert_eq!(
+            pick("xCORE USB Audio 2.0 ").as_deref(),
+            Some("xCORE USB Audio 2.0 ")
+        );
+        // No exact match: first case-insensitive substring, as before.
+        assert_eq!(pick("s2722").as_deref(), Some("DELL S2722DZ"));
+        assert_eq!(pick("xcore").as_deref(), Some("xCORE USB Audio 2.0 "));
+        assert_eq!(pick("HC4"), None);
+    }
+
     use super::*;
 
     /// Drive the detector with a sequence of (got, wanted) callbacks.
