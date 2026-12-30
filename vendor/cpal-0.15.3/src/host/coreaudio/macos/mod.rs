@@ -297,7 +297,12 @@ impl Device {
             let ranges: *mut AudioValueRange = ranges.as_mut_ptr() as *mut _;
             let ranges: &'static [AudioValueRange] = slice::from_raw_parts(ranges, n_ranges);
 
-            let audio_unit = audio_unit_from_device(self, true)?;
+            // Tune patch: open the unit in the scope being queried. Upstream
+            // 0.15.3 always passes `true` (input), so an output-only device
+            // that is not the system default fails with -10851 and
+            // `output_devices()` silently drops it. cpal 0.17 picks the scope too.
+            let audio_unit =
+                audio_unit_from_device(self, scope == kAudioObjectPropertyScopeInput)?;
             let buffer_size = get_io_buffer_frame_size_range(&audio_unit)?;
 
             // Collect the supported formats for the device.
@@ -399,7 +404,12 @@ impl Device {
                 }
             };
 
-            let audio_unit = audio_unit_from_device(self, true)?;
+            // Tune patch: open the unit in the scope being queried. Upstream
+            // 0.15.3 always passes `true` (input), so an output-only device
+            // that is not the system default fails with -10851 and
+            // `output_devices()` silently drops it. cpal 0.17 picks the scope too.
+            let audio_unit =
+                audio_unit_from_device(self, scope == kAudioObjectPropertyScopeInput)?;
             let buffer_size = get_io_buffer_frame_size_range(&audio_unit)?;
 
             let config = SupportedStreamConfig {
