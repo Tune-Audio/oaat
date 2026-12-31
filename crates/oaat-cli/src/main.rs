@@ -12,6 +12,7 @@ use oaat_core::format::AudioFormat;
 use oaat_core::message::{EndpointCapabilities, FormatAccept, FormatReject, TrackMetadata};
 use oaat_core::wire::PacketFlags;
 use oaat_endpoint::discovery::EndpointAnnouncement;
+use oaat_endpoint::servo::{DriftServo, ServoAction};
 use oaat_endpoint::sync::{PtsTracker, SharedClock};
 use oaat_endpoint::transport::{PlaybackCommand, VolumeCommand};
 #[cfg(target_os = "linux")]
@@ -617,7 +618,9 @@ async fn run_endpoint(
     let mut tracker: Option<PtsTracker> = None;
     let mut tracker_is_controller_domain = false;
     let mut stream_sample_rate: u32 = 0;
-    let mut last_drift: i64 = 0;
+    // Group membership and last drift: the servo only edits samples inside
+    // a group (see `oaat_endpoint::servo`).
+    let mut servo = DriftServo::default();
     let mut current_stream_id = String::new();
     let mut servo_ticks: u64 = 0;
     let mut servo_interval = tokio::time::interval(Duration::from_secs(1));
@@ -731,44 +734,28 @@ async fn run_endpoint(
                         now_ns()
                     };
                     let drift = t.drift_frames(now, frames);
-                    // Deadband of 0.5 ms: below that, jitter dominates and
-                    // correcting would cause hunting.
-                    let deadband = (stream_sample_rate / 2000).max(4) as i64;
-                    // Stalled catch-up: more than 0.5 s behind and the drift
-                    // barely moved since the last tick — the content needed to
-                    // catch up was lost (e.g. socket overflow on a very late
-                    // start), it will never arrive. Skipping further would
-                    // only produce silence: accept the residual latency by
-                    // rebasing the timeline, and keep the servo for rate
-                    // drift only.
-                    let progress = last_drift - drift;
-                    let stalled = drift > (stream_sample_rate / 2) as i64
-                        && last_drift != 0
-                        && progress < (stream_sample_rate / 10) as i64;
-                    if stalled {
-                        let shift_ns = drift as u64 * 1_000_000_000 / stream_sample_rate.max(1) as u64;
-                        tracker = Some(PtsTracker::new(t.start_ns() + shift_ns, stream_sample_rate));
-                        audio.set_correction(0);
-                        last_drift = 0;
-                        if daemon {
-                            info!(residual_ms = shift_ns / 1_000_000, "catch-up stalled, timeline rebased");
-                        } else {
-                            println!("Catch-up stalled, accepting {} ms residual latency", shift_ns / 1_000_000);
+                    // Outside a group, `step` always returns `Hold`: no sample
+                    // is ever dropped, repeated or shifted for a zone playing
+                    // alone.
+                    match servo.step(drift, stream_sample_rate) {
+                        ServoAction::Hold => audio.set_correction(0),
+                        ServoAction::Rebase { shift_ns } => {
+                            tracker = Some(PtsTracker::new(t.start_ns() + shift_ns, stream_sample_rate));
+                            audio.set_correction(0);
+                            if daemon {
+                                info!(residual_ms = shift_ns / 1_000_000, "catch-up stalled, timeline rebased");
+                            } else {
+                                println!("Catch-up stalled, accepting {} ms residual latency", shift_ns / 1_000_000);
+                            }
                         }
-                    } else if drift.abs() > deadband {
-                        // Cap at 1 s of frames: beyond that something is
-                        // broken and skipping forever would only mangle audio.
-                        let capped = drift.clamp(-(stream_sample_rate as i64), stream_sample_rate as i64);
-                        audio.set_correction(capped);
-                        last_drift = drift;
-                        if daemon {
-                            info!(drift_frames = drift, "drift correction queued");
-                        } else if drift.abs() > 1000 {
-                            println!("Drift: {drift} frames, correction queued");
+                        ServoAction::Correct(correction) => {
+                            audio.set_correction(correction.frames());
+                            if daemon {
+                                info!(drift_frames = drift, "drift correction queued");
+                            } else if drift.abs() > 1000 {
+                                println!("Drift: {drift} frames, correction queued");
+                            }
                         }
-                    } else {
-                        audio.set_correction(0);
-                        last_drift = drift;
                     }
                 }
             }
@@ -784,6 +771,10 @@ async fn run_endpoint(
                         controller_name,
                     } => {
                         connected = true;
+                        // A fresh connection plays alone until the controller
+                        // declares a group.
+                        servo.alone();
+                        audio.set_correction(0);
                         #[cfg(feature = "web-ui")]
                         {
                             let ctrl_name = controller_name.clone();
@@ -837,7 +828,7 @@ async fn run_endpoint(
                         started = false;
                         start_deadline = None;
                         tracker = None;
-                        last_drift = 0;
+                        servo.new_stream();
                         match audio.configure_with_device(fp.format, fp.sample_rate, fp.channels, current_audio_device.as_deref()) {
                             Ok(()) => {
                                 #[cfg(feature = "web-ui")]
@@ -1038,7 +1029,7 @@ async fn run_endpoint(
                             started = false;
                             start_deadline = None;
                             tracker = None;
-                            last_drift = 0;
+                            servo.new_stream();
                             if output_in_use {
                                 output_in_use = false;
                                 hooks.fire("stop");
@@ -1191,6 +1182,11 @@ async fn run_endpoint(
                         }
                     }
                     EndpointEvent::ZoneUpdated { zone_id, endpoint_ids } => {
+                        // The member list tells whether this zone is a group;
+                        // leaving it clears any pending correction.
+                        if servo.members_declared(endpoint_ids.len()) {
+                            audio.set_correction(0);
+                        }
                         if daemon {
                             info!(zone_id = %zone_id, members = endpoint_ids.len(), "zone updated");
                         } else {
@@ -1198,6 +1194,8 @@ async fn run_endpoint(
                         }
                     }
                     EndpointEvent::ZoneReleased { zone_id } => {
+                        servo.alone();
+                        audio.set_correction(0);
                         if daemon {
                             info!(zone_id = %zone_id, "released from zone");
                         } else {
@@ -1205,6 +1203,8 @@ async fn run_endpoint(
                         }
                     }
                     EndpointEvent::Disconnected => {
+                        servo.alone();
+                        audio.set_correction(0);
                         audio.stop();
                         connected = false;
                         released = false;
@@ -1245,7 +1245,7 @@ async fn run_endpoint(
                 started = false;
                 start_deadline = None;
                 tracker = None;
-                last_drift = 0;
+                servo.new_stream();
                 if connected {
                     let _ = ctrl_tx
                         .send(oaat_core::Message::EndpointRelease(oaat_core::message::EndpointRelease {
@@ -2035,4 +2035,29 @@ fn run_discover(timeout: u64) {
     }
 
     let _ = discovery.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    /// Structural guarantee: in the receiver loop, the audio output never
+    /// gets any correction other than `0` or a `Correction`, which only the
+    /// servo builds, and only inside a group.
+    #[test]
+    fn set_correction_only_gets_zero_or_a_group_correction() {
+        let source = include_str!("main.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let calls: Vec<&str> = code
+            .split(".set_correction(")
+            .skip(1)
+            .map(|rest| rest.split(')').next().unwrap())
+            .collect();
+        assert!(calls.len() >= 5, "calls found: {calls:?}");
+        for arg in &calls {
+            assert!(
+                *arg == "0" || *arg == "correction.frames(",
+                "set_correction({arg}): only a group Correction is allowed"
+            );
+        }
+        assert_eq!(calls.iter().filter(|a| **a != "0").count(), 1, "{calls:?}");
+    }
 }
