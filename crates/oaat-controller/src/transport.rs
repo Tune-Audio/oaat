@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
@@ -17,6 +18,18 @@ use crate::clock::{ClockMeasurement, SharedTimeSource, MonotonicTimeSource};
 const RESPONSE_CHANNEL_SLOTS: usize = 32;
 /// Slots stream stats never take, kept for negotiation replies.
 const STATS_RESERVED_SLOTS: usize = 8;
+
+/// Hands a negotiation reply to the relay task; never blocks.
+fn hand_off(
+    reply_tx: &mpsc::UnboundedSender<EndpointResponse>,
+    replies_in_relay: &AtomicUsize,
+    reply: EndpointResponse,
+) {
+    replies_in_relay.fetch_add(1, AtomicOrdering::AcqRel);
+    if reply_tx.send(reply).is_err() {
+        replies_in_relay.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
 
 #[derive(Clone)]
 pub struct ControllerConfig {
@@ -192,16 +205,22 @@ impl ConnectedEndpoint {
         // The TCP reader must never block: nothing guarantees the caller
         // drains `response_rx` (a `Zone` never reads it during a stream), and
         // a blocked reader no longer sees the endpoint disconnect, so a dead
-        // endpoint would stay in its zone. Negotiation replies go through an
-        // unbounded hand-off (one reply per proposal, so bounded by what the
-        // controller sends) and a relay task that alone waits for room: none
-        // is ever lost. Stats are optional: the reader drops them when the
-        // channel is low on room.
+        // endpoint would stay in its zone. Negotiation replies go through a
+        // hand-off and a relay task that alone waits for room: none is ever
+        // lost, and they keep their order (one reply per proposal, so what
+        // waits is bounded by what the controller sends; `Zone` drops stale
+        // ones before each proposal). Stats are optional: the reader only
+        // forwards one when no reply is waiting in the hand-off (so the order
+        // is kept) and the channel has room to spare; otherwise it is dropped.
         let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<EndpointResponse>();
+        let replies_in_relay = Arc::new(AtomicUsize::new(0));
         let relay_tx = response_tx.clone();
+        let relay_pending = replies_in_relay.clone();
         tokio::spawn(async move {
             while let Some(reply) = reply_rx.recv().await {
-                if relay_tx.send(reply).await.is_err() {
+                let sent = relay_tx.send(reply).await;
+                relay_pending.fetch_sub(1, AtomicOrdering::AcqRel);
+                if sent.is_err() {
                     break;
                 }
             }
@@ -222,7 +241,11 @@ impl ConnectedEndpoint {
                             match msg {
                                 Message::FormatAccept(fa) => {
                                     debug!(stream_id = %fa.stream_id, "format accepted");
-                                    let _ = reply_tx.send(EndpointResponse::FormatAccept(fa));
+                                    hand_off(
+                                        &reply_tx,
+                                        &replies_in_relay,
+                                        EndpointResponse::FormatAccept(fa),
+                                    );
                                 }
                                 Message::FormatCounter(fc) => {
                                     debug!(
@@ -231,7 +254,11 @@ impl ConnectedEndpoint {
                                         bits = fc.bits_per_sample,
                                         "format counter-proposed"
                                     );
-                                    let _ = reply_tx.send(EndpointResponse::FormatCounter(fc));
+                                    hand_off(
+                                        &reply_tx,
+                                        &replies_in_relay,
+                                        EndpointResponse::FormatCounter(fc),
+                                    );
                                 }
                                 Message::FormatReject(fr) => {
                                     debug!(
@@ -239,14 +266,22 @@ impl ConnectedEndpoint {
                                         reason = %fr.reason,
                                         "format rejected"
                                     );
-                                    let _ = reply_tx.send(EndpointResponse::FormatReject(fr));
+                                    hand_off(
+                                        &reply_tx,
+                                        &replies_in_relay,
+                                        EndpointResponse::FormatReject(fr),
+                                    );
                                 }
                                 Message::NextTrackReady(ntr) => {
                                     debug!(
                                         stream_id = %ntr.stream_id,
                                         "next track ready (gapless)"
                                     );
-                                    let _ = reply_tx.send(EndpointResponse::NextTrackReady(ntr));
+                                    hand_off(
+                                        &reply_tx,
+                                        &replies_in_relay,
+                                        EndpointResponse::NextTrackReady(ntr),
+                                    );
                                 }
                                 Message::NextTrackReformat(ntf) => {
                                     debug!(
@@ -255,7 +290,11 @@ impl ConnectedEndpoint {
                                         rate = ntf.sample_rate,
                                         "next track reformat"
                                     );
-                                    let _ = reply_tx.send(EndpointResponse::NextTrackReformat(ntf));
+                                    hand_off(
+                                        &reply_tx,
+                                        &replies_in_relay,
+                                        EndpointResponse::NextTrackReformat(ntf),
+                                    );
                                 }
                                 Message::StreamStats(ss) => {
                                     info!(
@@ -269,7 +308,9 @@ impl ConnectedEndpoint {
                                     );
                                     // Stats never take the last slots: those
                                     // stay for negotiation replies.
-                                    if response_tx.capacity() > STATS_RESERVED_SLOTS {
+                                    if replies_in_relay.load(AtomicOrdering::Acquire) == 0
+                                        && response_tx.capacity() > STATS_RESERVED_SLOTS
+                                    {
                                         let _ =
                                             response_tx.try_send(EndpointResponse::StreamStats(ss));
                                     }
@@ -319,6 +360,17 @@ impl ConnectedEndpoint {
         w.write_all(&FrameCodec::encode(msg)).await?;
         w.flush().await?;
         Ok(())
+    }
+
+    /// Drops the replies nobody read. A caller that does not wait for
+    /// replies (a `Zone`) calls it before each proposal, so unread replies
+    /// never pile up.
+    pub fn discard_responses(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.response_rx.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
     }
 
     pub async fn propose_format(

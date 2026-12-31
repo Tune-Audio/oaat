@@ -156,9 +156,13 @@ async fn a_dead_member_is_announced_to_the_survivor() {
 }
 
 fn stats() -> oaat_core::Message {
+    stats_n(0)
+}
+
+fn stats_n(n: u64) -> oaat_core::Message {
     oaat_core::Message::StreamStats(oaat_core::message::StreamStats {
         stream_id: "s".into(),
-        buffer_frames: 0,
+        buffer_frames: n,
         drift_us: 0,
         corrections_net_frames: 0,
         packets_lost: 0,
@@ -210,4 +214,56 @@ async fn negotiation_replies_are_never_lost() {
     }
     let want: Vec<String> = (0..40).map(|t| format!("track-{t}")).collect();
     assert_eq!(rejects, want, "every reply, in order");
+}
+
+/// Replies and stats keep the order they arrived in: a stat is dropped or
+/// delivered, never ahead of a reply sent before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_and_stats_keep_their_order() {
+    let b = endpoint("member-b").await;
+    let config = ControllerConfig {
+        controller_id: "controller-test".into(),
+        controller_name: "controller test".into(),
+        features: vec![],
+        clock_port: 0,
+        tls: false,
+    };
+    let mut conn = ConnectedEndpoint::connect(&config, b.addr).await.unwrap();
+    for i in 0..60u64 {
+        b.control
+            .send(oaat_core::Message::FormatReject(
+                oaat_core::message::FormatReject {
+                    stream_id: i.to_string(),
+                    reason: "test".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        b.control.send(stats_n(i)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut last_reject: Option<u64> = None;
+    let mut rejects = 0;
+    while rejects < 60 {
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.response_rx.recv())
+            .await
+            .expect("a negotiation reply was lost")
+            .expect("channel closed");
+        match reply {
+            EndpointResponse::FormatReject(r) => {
+                let i: u64 = r.stream_id.parse().unwrap();
+                assert_eq!(i, rejects, "replies in order");
+                last_reject = Some(i);
+                rejects += 1;
+            }
+            EndpointResponse::StreamStats(ss) => {
+                assert!(
+                    last_reject.is_some_and(|r| r >= ss.buffer_frames),
+                    "stat {} delivered ahead of the reply sent before it",
+                    ss.buffer_frames
+                );
+            }
+            _ => {}
+        }
+    }
 }

@@ -432,6 +432,9 @@ impl Zone {
         });
 
         for (id, entry) in &mut self.endpoints {
+            // A zone does not wait for replies: drop the unread ones, or
+            // they pile up for as long as the endpoint stays connected.
+            entry.endpoint.discard_responses();
             if let Err(e) = entry
                 .endpoint
                 .propose_format(

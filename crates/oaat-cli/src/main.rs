@@ -1991,7 +1991,10 @@ async fn run_multiroom(
     .unwrap();
 
     zone.stop_all(stream_id).await.unwrap();
-    println!("\nDone. {sample_offset} samples sent to {n} endpoints in sync.");
+    println!(
+        "\nDone. {sample_offset} samples sent, {} endpoint(s) still in the zone.",
+        zone.endpoint_count()
+    );
 }
 
 /// The process-wide monotonic OAAT clock (#34): see `oaat_core::time`.
