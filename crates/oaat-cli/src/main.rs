@@ -920,9 +920,10 @@ async fn run_endpoint(
                                 // usable and the PTS is plausibly absolute
                                 // (age < 30 s — a relative PTS from a legacy
                                 // controller would be hours in the past),
-                                // track against the controller timeline: the
-                                // servo will skip forward and realign with
-                                // the rest of the zone. Otherwise fall back
+                                // track against the controller timeline: in a
+                                // group the servo will skip forward and
+                                // realign with the others (alone, it never
+                                // edits samples). Otherwise fall back
                                 // to local-clock rate stabilization.
                                 let pts_age_ns = clock
                                     .local_to_controller(now)
@@ -939,13 +940,14 @@ async fn run_endpoint(
                                     info!(
                                         bootstrapped = clock.is_bootstrapped(),
                                         late_ms,
-                                        realign = tracker_is_controller_domain,
+                                        realign = tracker_is_controller_domain && servo.in_group(),
                                         "playback started immediately (missed PTS deadline)"
                                     );
                                 } else {
                                     println!(
                                         "Playback started immediately ({} ms late, realign: {})",
-                                        late_ms, tracker_is_controller_domain,
+                                        late_ms,
+                                        tracker_is_controller_domain && servo.in_group(),
                                     );
                                 }
                             }

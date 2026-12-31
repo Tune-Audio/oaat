@@ -105,9 +105,10 @@ async fn a_dead_member_is_announced_to_the_survivor() {
         "A must first learn it is grouped"
     );
 
-    // B reports stats for a while (more than the controller's 32-slot
-    // response channel, which a zone never drains during a stream), then
-    // dies abruptly: its transport (and its connection) goes away.
+    // B reports stats for a while, then answers many format proposals (one
+    // per track): more than the controller's 32-slot response channel, which
+    // a zone never drains during a stream. Then it dies abruptly: its
+    // transport (and its connection) goes away.
     for _ in 0..40 {
         b.control
             .send(oaat_core::Message::StreamStats(
@@ -120,6 +121,16 @@ async fn a_dead_member_is_announced_to_the_survivor() {
                     packets_recovered: 0,
                     bit_perfect: true,
                     underruns: 0,
+                },
+            ))
+            .await
+            .unwrap();
+    }
+    for track in 0..40 {
+        b.control
+            .send(oaat_core::Message::FormatAccept(
+                oaat_core::message::FormatAccept {
+                    stream_id: format!("track-{track}"),
                 },
             ))
             .await
