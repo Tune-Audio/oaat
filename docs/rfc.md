@@ -160,6 +160,7 @@ TXT records carry endpoint metadata for the Controller to use before establishin
 | `ch` | YES | `2` | Maximum channel count |
 | `vol` | NO | `hw` | Volume control type: `hw`, `sw`, `fixed`, `none` |
 | `fw` | NO | `2.1.0` | Firmware/software version |
+| `os` | NO | `linux` | Operating system: `macos`, `windows` or `linux`. Controllers MUST accept its absence (endpoints built before it) and ignore any other value |
 
 ### 3.4 Controller Announcement (Optional)
 
