@@ -1,0 +1,125 @@
+//! A member of a multi-endpoint zone disappears: the remaining endpoints
+//! must be told (`ZoneUpdate`), or a lone survivor keeps believing it is
+//! grouped and keeps correcting its drift (dropping or repeating samples).
+//! Real controller `Zone`, real endpoint transports, no audio device.
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use oaat_controller::{ControllerConfig, Zone};
+use oaat_core::format::AudioFormat;
+use oaat_core::message::EndpointCapabilities;
+use oaat_endpoint::{EndpointConfig, EndpointEvent, EndpointTransport};
+use tokio::sync::mpsc;
+
+struct Endpoint {
+    addr: SocketAddr,
+    events: mpsc::Receiver<EndpointEvent>,
+    task: tokio::task::JoinHandle<()>,
+    _control: mpsc::Sender<oaat_core::Message>,
+}
+
+async fn endpoint(id: &str) -> Endpoint {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let config = EndpointConfig {
+        endpoint_id: id.into(),
+        endpoint_name: id.into(),
+        control_addr: addr,
+        audio_addr: "127.0.0.1:0".parse().unwrap(),
+        clock_addr: "127.0.0.1:0".parse().unwrap(),
+        capabilities: EndpointCapabilities {
+            pcm_max_rate: 192_000,
+            pcm_max_bits: 32,
+            dsd_max_rate: None,
+            channels_max: 2,
+            formats: vec![AudioFormat::PcmS16le],
+            volume: None,
+            gapless: false,
+            seek: false,
+        },
+        buffer_size_ms: 1000,
+        tls: false,
+        defer_format_accept: false,
+    };
+    let (event_tx, events) = mpsc::channel(256);
+    let (control, control_rx) = mpsc::channel(32);
+    let task = tokio::spawn(async move {
+        let _ = EndpointTransport::run(config, event_tx, control_rx).await;
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    while tokio::net::TcpStream::connect(addr).await.is_err() {
+        assert!(Instant::now() < end, "endpoint {id} does not listen");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Endpoint {
+        addr,
+        events,
+        task,
+        _control: control,
+    }
+}
+
+/// Waits for a `ZoneUpdated` whose member list is exactly `members`.
+async fn wait_members(ep: &mut Endpoint, members: &[&str]) -> bool {
+    let mut want: Vec<String> = members.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = ep.events.recv().await {
+            if let EndpointEvent::ZoneUpdated {
+                mut endpoint_ids, ..
+            } = ev
+            {
+                endpoint_ids.sort();
+                if endpoint_ids == want {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_member_is_announced_to_the_survivor() {
+    let mut a = endpoint("survivor-a").await;
+    let b = endpoint("member-b").await;
+    let config = ControllerConfig {
+        controller_id: "controller-test".into(),
+        controller_name: "controller test".into(),
+        features: vec![],
+        clock_port: 0,
+        tls: false,
+    };
+    let mut zone = Zone::new("zone-1".into(), "Zone".into(), config);
+    zone.add_endpoint(a.addr).await.unwrap();
+    zone.add_endpoint(b.addr).await.unwrap();
+    assert!(
+        wait_members(&mut a, &["survivor-a", "member-b"]).await,
+        "A must first learn it is grouped"
+    );
+
+    // B dies abruptly: its transport (and its connection) goes away.
+    b.task.abort();
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut pruned = Vec::new();
+    while pruned.is_empty() {
+        assert!(Instant::now() < end, "B never seen dead");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for id in zone.check_health() {
+            zone.mark_disconnected(&id);
+        }
+        pruned = zone.prune_disconnected_and_notify().await;
+    }
+    assert_eq!(pruned, vec!["member-b".to_string()]);
+    assert!(
+        wait_members(&mut a, &["survivor-a"]).await,
+        "the survivor was not told it is alone"
+    );
+}

@@ -558,6 +558,8 @@ async fn run_endpoint(
         println!();
     }
 
+    // This receiver's id, to find itself in a zone's member list.
+    let me = endpoint_id.clone();
     let ep_config = EndpointConfig {
         endpoint_id,
         endpoint_name: name,
@@ -737,19 +739,17 @@ async fn run_endpoint(
                     // Outside a group, `step` always returns `Hold`: no sample
                     // is ever dropped, repeated or shifted for a zone playing
                     // alone.
-                    match servo.step(drift, stream_sample_rate) {
-                        ServoAction::Hold => audio.set_correction(0),
+                    match servo.step(drift, stream_sample_rate, &audio) {
+                        ServoAction::Hold => {}
                         ServoAction::Rebase { shift_ns } => {
                             tracker = Some(PtsTracker::new(t.start_ns() + shift_ns, stream_sample_rate));
-                            audio.set_correction(0);
                             if daemon {
                                 info!(residual_ms = shift_ns / 1_000_000, "catch-up stalled, timeline rebased");
                             } else {
                                 println!("Catch-up stalled, accepting {} ms residual latency", shift_ns / 1_000_000);
                             }
                         }
-                        ServoAction::Correct(correction) => {
-                            audio.set_correction(correction.frames());
+                        ServoAction::Corrected { .. } => {
                             if daemon {
                                 info!(drift_frames = drift, "drift correction queued");
                             } else if drift.abs() > 1000 {
@@ -773,8 +773,7 @@ async fn run_endpoint(
                         connected = true;
                         // A fresh connection plays alone until the controller
                         // declares a group.
-                        servo.alone();
-                        audio.set_correction(0);
+                        servo.alone(&audio);
                         #[cfg(feature = "web-ui")]
                         {
                             let ctrl_name = controller_name.clone();
@@ -1012,7 +1011,7 @@ async fn run_endpoint(
                             // running: position tracking is meaningless from
                             // here on, disable the servo for this stream.
                             tracker = None;
-                            audio.set_correction(0);
+                            servo.cancel(&audio);
                         }
                         PlaybackCommand::Stop(id) => {
                             if daemon {
@@ -1052,7 +1051,7 @@ async fn run_endpoint(
                             // PTS continuity is broken by a seek: disable the
                             // servo, playback re-arms on the next stream.
                             tracker = None;
-                            audio.set_correction(0);
+                            servo.cancel(&audio);
                             if daemon {
                                 info!(stream_id = %id, position_ms = pos, "seek — ALSA flushed");
                             } else {
@@ -1175,6 +1174,7 @@ async fn run_endpoint(
                         }
                     },
                     EndpointEvent::ZoneAssigned { zone_id } => {
+                        servo.zone_assigned(&zone_id, &audio);
                         if daemon {
                             info!(zone_id = %zone_id, "assigned to zone");
                         } else {
@@ -1184,9 +1184,7 @@ async fn run_endpoint(
                     EndpointEvent::ZoneUpdated { zone_id, endpoint_ids } => {
                         // The member list tells whether this zone is a group;
                         // leaving it clears any pending correction.
-                        if servo.members_declared(endpoint_ids.len()) {
-                            audio.set_correction(0);
-                        }
+                        servo.zone_updated(&zone_id, &endpoint_ids, &me, &audio);
                         if daemon {
                             info!(zone_id = %zone_id, members = endpoint_ids.len(), "zone updated");
                         } else {
@@ -1194,8 +1192,7 @@ async fn run_endpoint(
                         }
                     }
                     EndpointEvent::ZoneReleased { zone_id } => {
-                        servo.alone();
-                        audio.set_correction(0);
+                        servo.alone(&audio);
                         if daemon {
                             info!(zone_id = %zone_id, "released from zone");
                         } else {
@@ -1203,8 +1200,7 @@ async fn run_endpoint(
                         }
                     }
                     EndpointEvent::Disconnected => {
-                        servo.alone();
-                        audio.set_correction(0);
+                        servo.alone(&audio);
                         audio.stop();
                         connected = false;
                         released = false;
@@ -2039,25 +2035,21 @@ fn run_discover(timeout: u64) {
 
 #[cfg(test)]
 mod tests {
-    /// Structural guarantee: in the receiver loop, the audio output never
-    /// gets any correction other than `0` or a `Correction`, which only the
-    /// servo builds, and only inside a group.
+    /// Structural guarantee: the receiver loop never touches the output's
+    /// correction; only `oaat_endpoint::servo` drives it, with a non-zero
+    /// value only inside a group.
     #[test]
-    fn set_correction_only_gets_zero_or_a_group_correction() {
-        let source = include_str!("main.rs");
-        let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        let calls: Vec<&str> = code
-            .split(".set_correction(")
-            .skip(1)
-            .map(|rest| rest.split(')').next().unwrap())
+    fn only_the_servo_drives_the_correction() {
+        let source: String = include_str!("main.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
             .collect();
-        assert!(calls.len() >= 5, "calls found: {calls:?}");
-        for arg in &calls {
-            assert!(
-                *arg == "0" || *arg == "correction.frames(",
-                "set_correction({arg}): only a group Correction is allowed"
-            );
-        }
-        assert_eq!(calls.iter().filter(|a| **a != "0").count(), 1, "{calls:?}");
+        let code = source.split("#[cfg(test)]modtests").next().unwrap();
+        assert_eq!(
+            code.matches("set_correction").count(),
+            0,
+            "only oaat_endpoint::servo may drive the correction"
+        );
+        assert_eq!(code.matches("servo.step(").count(), 1);
     }
 }

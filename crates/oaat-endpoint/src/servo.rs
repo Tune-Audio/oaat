@@ -3,18 +3,20 @@
 //!
 //! Requirement: OUTSIDE A GROUP, NO synchronization path drops, repeats or
 //! shifts a sample. This is guaranteed by structure, not by a threshold:
-//! - the only non-zero value a receiver loop can hand to `set_correction` is
-//!   a [`Correction`], whose field is private to this module: only
-//!   [`DriftServo::step`] builds one;
-//! - [`DriftServo::step`] builds one only inside a group, i.e. when the
-//!   controller has declared at least two members (`ZoneUpdate`, protocol
-//!   v1, unchanged).
+//! - a receiver loop never calls `set_correction` itself: only this module
+//!   drives the output's correction, through [`CorrectableOutput`];
+//! - this module hands it a non-zero value only from [`DriftServo::step`],
+//!   and only inside a group;
+//! - leaving a group, a new zone assignment, a new connection, a
+//!   disconnection or a `ZoneRelease` clear any pending correction.
 //!
 //! Who is in a group: a controller drives a single zone over a plain
 //! connection, without `ZoneAssign` or `ZoneUpdate`. A multi-endpoint zone
-//! (`oaat_controller::Zone`) sends the member list (`ZoneUpdate`) on every
-//! add or remove. Without such a declaration the receiver plays alone, and
-//! it plays alone again on every new connection.
+//! (`oaat_controller::Zone`) sends `ZoneAssign`, then the member list
+//! (`ZoneUpdate`, protocol v1, unchanged) on every add or remove. The
+//! receiver is in a group when the list for ITS zone holds at least two
+//! distinct members, itself included. Without such a declaration it plays
+//! alone, and it plays alone again on every new connection.
 //!
 //! Why: the measured position (`frames_played`) only moves by whole audio
 //! callbacks (often 256 to 1024 frames, about 5 to 21 ms), far coarser than
@@ -22,55 +24,87 @@
 //! this quantization noise dozens of times per second, with no real drift
 //! to compensate.
 
-/// A drift correction to hand to the audio output (`set_correction`).
-/// Private field: only [`DriftServo::step`], inside a group, builds one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Correction(i64);
+/// What receives the correction: the receiver's audio output.
+pub trait CorrectableOutput {
+    /// Frames to skip (positive) or to repeat (negative); 0: none.
+    fn correct(&self, frames: i64);
+}
 
-impl Correction {
-    /// Frames to skip (positive) or to repeat (negative).
-    pub fn frames(self) -> i64 {
-        self.0
+#[cfg(feature = "audio-output")]
+impl CorrectableOutput for crate::CpalOutput {
+    fn correct(&self, frames: i64) {
+        self.set_correction(frames);
     }
 }
 
-/// What the receiver loop must do after a measurement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServoAction {
-    /// No sample edit: `set_correction(0)`.
-    Hold,
-    /// Stalled catch-up (group only): move the timeline forward by
-    /// `shift_ns`, no sample edit.
-    Rebase { shift_ns: u64 },
-    /// Group only: `set_correction(c.frames())`.
-    Correct(Correction),
+#[cfg(target_os = "linux")]
+impl CorrectableOutput for crate::AlsaDirectOutput {
+    fn correct(&self, frames: i64) {
+        self.set_correction(frames);
+    }
 }
 
-/// Servo state of a receiver: group membership and last measured drift.
+/// What a servo step did, for the loop (logging, timeline). The correction
+/// has already been handed to the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServoAction {
+    /// No sample edit.
+    Hold,
+    /// Stalled catch-up (group only): the loop moves its timeline forward
+    /// by `shift_ns`; no sample edit.
+    Rebase { shift_ns: u64 },
+    /// Group only: `frames` handed to the output.
+    Corrected { frames: i64 },
+}
+
+/// Servo state of a receiver: zone, group membership and last drift.
 #[derive(Debug, Default, Clone)]
 pub struct DriftServo {
-    members: usize,
+    zone: Option<String>,
+    in_group: bool,
     last_drift: i64,
 }
 
 impl DriftServo {
-    /// Controller `ZoneUpdate`: `members` endpoints in the zone. Returns
-    /// `true` when the receiver has just LEFT a group: the loop must then
-    /// clear any pending correction.
-    pub fn members_declared(&mut self, members: usize) -> bool {
-        let before = self.in_group();
-        self.members = members;
-        if before != self.in_group() {
-            self.last_drift = 0;
-        }
-        before && !self.in_group()
+    /// New connection, disconnection, `ZoneRelease`: the receiver plays
+    /// alone again, any pending correction is cleared.
+    pub fn alone(&mut self, output: &impl CorrectableOutput) {
+        self.zone = None;
+        self.in_group = false;
+        self.last_drift = 0;
+        output.correct(0);
     }
 
-    /// New connection, disconnection, `ZoneRelease`: the receiver plays
-    /// alone again.
-    pub fn alone(&mut self) {
-        self.members = 0;
-        self.last_drift = 0;
+    /// `ZoneAssign`: new zone, alone until its members are declared.
+    pub fn zone_assigned(&mut self, zone_id: &str, output: &impl CorrectableOutput) {
+        self.alone(output);
+        self.zone = Some(zone_id.to_owned());
+    }
+
+    /// `ZoneUpdate`: `members` of zone `zone_id`; `me` is this receiver's
+    /// endpoint id. An update for another zone is ignored.
+    pub fn zone_updated(
+        &mut self,
+        zone_id: &str,
+        members: &[String],
+        me: &str,
+        output: &impl CorrectableOutput,
+    ) {
+        if self.zone.as_deref().is_some_and(|z| z != zone_id) {
+            return;
+        }
+        let mut distinct: Vec<&str> = members.iter().map(String::as_str).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let in_group = distinct.len() > 1 && distinct.contains(&me);
+        if in_group != self.in_group {
+            self.last_drift = 0;
+            if !in_group {
+                output.correct(0);
+            }
+        }
+        self.zone = Some(zone_id.to_owned());
+        self.in_group = in_group;
     }
 
     /// New stream (format, stop, release): measurement starts over.
@@ -78,19 +112,30 @@ impl DriftServo {
         self.last_drift = 0;
     }
 
-    /// The controller has declared at least two members.
+    /// Pause, seek: any pending correction is cleared.
+    pub fn cancel(&self, output: &impl CorrectableOutput) {
+        output.correct(0);
+    }
+
+    /// The controller has declared a group this receiver belongs to.
     pub fn in_group(&self) -> bool {
-        self.members > 1
+        self.in_group
     }
 
     /// One servo step (every second), from the measured drift in frames
     /// (positive: playback is behind).
-    pub fn step(&mut self, drift: i64, sample_rate: u32) -> ServoAction {
+    pub fn step(
+        &mut self,
+        drift: i64,
+        sample_rate: u32,
+        output: &impl CorrectableOutput,
+    ) -> ServoAction {
         // Outside a group: no skip, no repeat, no rebase. Playback follows
-        // the audio device clock, as it already does on ALSA, where
-        // `set_correction` is a no-op.
-        if !self.in_group() {
+        // the audio device clock, as it already does on ALSA, where the
+        // correction is a no-op.
+        if !self.in_group {
             self.last_drift = 0;
+            output.correct(0);
             return ServoAction::Hold;
         }
         // Inside a group: unchanged behavior. Deadband of 0.5 ms (below one
@@ -106,17 +151,19 @@ impl DriftServo {
             && progress < (sample_rate / 10) as i64;
         if stalled {
             self.last_drift = 0;
+            output.correct(0);
             ServoAction::Rebase {
                 shift_ns: drift as u64 * 1_000_000_000 / sample_rate.max(1) as u64,
             }
         } else if drift.abs() > deadband {
             self.last_drift = drift;
             // Cap at 1 s of frames.
-            ServoAction::Correct(Correction(
-                drift.clamp(-(sample_rate as i64), sample_rate as i64),
-            ))
+            let frames = drift.clamp(-(sample_rate as i64), sample_rate as i64);
+            output.correct(frames);
+            ServoAction::Corrected { frames }
         } else {
             self.last_drift = drift;
+            output.correct(0);
             ServoAction::Hold
         }
     }
@@ -125,37 +172,59 @@ impl DriftServo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// An output that keeps the last correction received, and all of them.
+    #[derive(Default)]
+    struct Probe {
+        last: Cell<i64>,
+        received: RefCell<Vec<i64>>,
+    }
+
+    impl CorrectableOutput for Probe {
+        fn correct(&self, frames: i64) {
+            self.last.set(frames);
+            self.received.borrow_mut().push(frames);
+        }
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
 
     /// The sample edit of `CpalOutput::write_audio`, reproduced: full jump
     /// beyond 1200 frames, otherwise at most 2 frames skipped or repeated
     /// per packet.
+    #[derive(Default)]
     struct SimulatedOutput {
-        pending: i64,
+        pending: Cell<i64>,
         net_adjust: i64,
         edited: u64,
+    }
+
+    impl CorrectableOutput for SimulatedOutput {
+        fn correct(&self, frames: i64) {
+            self.pending.set(frames);
+        }
     }
 
     impl SimulatedOutput {
         fn write(&mut self, frames: i64) {
             const MAX_PER_WRITE: i64 = 2;
             const JUMP_THRESHOLD: i64 = 1200;
-            let p = self.pending;
-            if p > JUMP_THRESHOLD && frames > 0 {
-                let n = p.min(frames);
-                self.pending -= n;
-                self.net_adjust += n;
-                self.edited += n as u64;
+            let p = self.pending.get();
+            let n = if p > JUMP_THRESHOLD && frames > 0 {
+                p.min(frames)
             } else if p > 0 && frames > 1 {
-                let n = p.min(MAX_PER_WRITE).min(frames - 1);
-                self.pending -= n;
-                self.net_adjust += n;
-                self.edited += n as u64;
+                p.min(MAX_PER_WRITE).min(frames - 1)
             } else if p < 0 && frames > 0 {
-                let n = (-p).min(MAX_PER_WRITE);
-                self.pending += n;
-                self.net_adjust -= n;
-                self.edited += n as u64;
-            }
+                -((-p).min(MAX_PER_WRITE))
+            } else {
+                0
+            };
+            self.pending.set(p - n);
+            self.net_adjust += n;
+            self.edited += n.unsigned_abs();
         }
     }
 
@@ -173,11 +242,7 @@ mod tests {
     fn playback(servo: &mut DriftServo, rate: u32, block: u64, ppm: f64, secs: u64) -> Outcome {
         const PACKET: i64 = 480;
         const MS: u64 = 1_000_000;
-        let mut out = SimulatedOutput {
-            pending: 0,
-            net_adjust: 0,
-            edited: 0,
-        };
+        let mut out = SimulatedOutput::default();
         let mut start_ns: u64 = 0;
         let mut written: u64 = 0;
         let mut next_step = 1_000 * MS + 3_300_000;
@@ -197,13 +262,8 @@ mod tests {
                 let expected =
                     (t.saturating_sub(start_ns) as u128 * rate as u128 / 1_000_000_000) as i64;
                 drift = expected - position;
-                match servo.step(drift, rate) {
-                    ServoAction::Hold => out.pending = 0,
-                    ServoAction::Rebase { shift_ns } => {
-                        start_ns += shift_ns;
-                        out.pending = 0;
-                    }
-                    ServoAction::Correct(c) => out.pending = c.frames(),
+                if let ServoAction::Rebase { shift_ns } = servo.step(drift, rate, &out) {
+                    start_ns += shift_ns;
                 }
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
@@ -221,6 +281,15 @@ mod tests {
 
     const BLOCKS: [u64; 5] = [64, 256, 480, 512, 1024];
     const RATES: [u32; 2] = [44_100, 48_000];
+
+    fn grouped() -> DriftServo {
+        let mut s = DriftServo::default();
+        let p = Probe::default();
+        s.zone_assigned("z", &p);
+        s.zone_updated("z", &ids(&["me", "other"]), "me", &p);
+        assert!(s.in_group());
+        s
+    }
 
     /// Zone playing alone, no real drift, 60 s: NO frame edited, whatever
     /// the callback size.
@@ -249,8 +318,14 @@ mod tests {
             assert_eq!(o.edited, 0, "block {b}");
         }
         let mut s = DriftServo::default();
-        assert_eq!(s.step(48_000, 48_000), ServoAction::Hold, "1 s late start");
-        assert_eq!(s.step(-48_000, 48_000), ServoAction::Hold);
+        let p = Probe::default();
+        assert_eq!(
+            s.step(48_000, 48_000, &p),
+            ServoAction::Hold,
+            "1 s late start"
+        );
+        assert_eq!(s.step(-48_000, 48_000, &p), ServoAction::Hold);
+        assert!(p.received.borrow().iter().all(|&c| c == 0));
     }
 
     /// Counter-check: in a group, with a real drift (device 200 ppm slow:
@@ -259,8 +334,7 @@ mod tests {
     #[test]
     fn in_group_correction_still_acts() {
         for b in BLOCKS {
-            let mut s = DriftServo::default();
-            s.members_declared(2);
+            let mut s = grouped();
             let o = playback(&mut s, 48_000, b, -200.0, 60);
             assert!(o.edited > 0, "block {b}: no correction in a group");
             assert!(
@@ -276,20 +350,55 @@ mod tests {
         }
     }
 
+    /// Leaving the group clears the PENDING correction, and nothing is
+    /// corrected afterwards.
+    #[test]
+    fn leaving_the_group_clears_the_pending_correction() {
+        let p = Probe::default();
+        let mut s = grouped();
+        assert_eq!(
+            s.step(500, 48_000, &p),
+            ServoAction::Corrected { frames: 500 }
+        );
+        assert_eq!(p.last.get(), 500);
+        s.zone_updated("z", &ids(&["me"]), "me", &p);
+        assert!(!s.in_group());
+        assert_eq!(p.last.get(), 0, "pending correction not cleared");
+        assert_eq!(s.step(500, 48_000, &p), ServoAction::Hold);
+        assert_eq!(p.last.get(), 0);
+    }
+
+    /// Every return to "alone" clears the pending correction too.
+    #[test]
+    fn alone_and_reassignment_clear_the_correction() {
+        let p = Probe::default();
+        let mut s = grouped();
+        s.step(500, 48_000, &p);
+        s.alone(&p);
+        assert_eq!(p.last.get(), 0);
+        assert!(!s.in_group());
+
+        let mut s = grouped();
+        s.step(500, 48_000, &p);
+        s.zone_assigned("z2", &p);
+        assert_eq!(p.last.get(), 0);
+        assert!(!s.in_group(), "new assignment: alone");
+    }
+
     #[test]
     fn group_membership() {
+        let p = Probe::default();
         let mut s = DriftServo::default();
         assert!(!s.in_group(), "alone until something is declared");
-        assert!(!s.members_declared(1), "one member: alone");
-        assert!(!s.in_group());
-        assert!(!s.members_declared(3));
+        s.zone_updated("z", &ids(&["me"]), "me", &p);
+        assert!(!s.in_group(), "one member: alone");
+        s.zone_updated("z", &ids(&["me", "me"]), "me", &p);
+        assert!(!s.in_group(), "duplicate: one distinct member");
+        s.zone_updated("z", &ids(&["a", "b"]), "me", &p);
+        assert!(!s.in_group(), "list without this receiver");
+        s.zone_updated("z", &ids(&["me", "b", "c"]), "me", &p);
         assert!(s.in_group());
-        assert!(matches!(s.step(500, 48_000), ServoAction::Correct(c) if c.frames() == 500));
-        assert!(s.members_declared(1), "leaving the group is reported");
-        assert_eq!(s.step(500, 48_000), ServoAction::Hold);
-        s.members_declared(2);
-        s.alone();
-        assert!(!s.in_group(), "new connection: alone");
-        assert_eq!(s.step(500, 48_000), ServoAction::Hold);
+        s.zone_updated("other", &ids(&["me"]), "me", &p);
+        assert!(s.in_group(), "update for another zone: ignored");
     }
 }
