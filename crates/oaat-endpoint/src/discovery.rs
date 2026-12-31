@@ -34,6 +34,22 @@ pub struct EndpointAnnouncement {
     pub firmware: Option<String>,
 }
 
+/// Value of the optional TXT `os` key: the operating system the endpoint
+/// runs on (`macos`, `windows` or `linux`), fixed at build time. Absent on
+/// any other system, and from endpoints built before this key existed:
+/// controllers must not require it.
+pub fn os_txt() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("macos")
+    } else if cfg!(target_os = "windows") {
+        Some("windows")
+    } else if cfg!(target_os = "linux") {
+        Some("linux")
+    } else {
+        None
+    }
+}
+
 fn detect_local_ip() -> Ipv4Addr {
     if let Some(sock) = std::net::UdpSocket::bind("0.0.0.0:0").ok()
         && sock.connect("8.8.8.8:53").is_ok()
@@ -90,6 +106,9 @@ impl EndpointAnnouncement {
         }
         if let Some(ref fw) = self.firmware {
             props.push(("fw", fw));
+        }
+        if let Some(os) = os_txt() {
+            props.push(("os", os));
         }
 
         let service = ServiceInfo::new(
@@ -270,6 +289,20 @@ mod tests {
             vendor: None,
             firmware: None,
         }
+    }
+
+    /// The record announces the operating system in TXT `os`, and only one
+    /// of the three documented values.
+    #[test]
+    fn record_announces_os() {
+        let (svc, _) = announcement("OsRecord").service_info().unwrap();
+        let os = svc.get_property_val_str("os");
+        assert_eq!(os, os_txt());
+        if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            assert!(matches!(os, Some("macos" | "windows" | "linux")), "{os:?}");
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(os, Some("linux"));
     }
 
     #[test]
