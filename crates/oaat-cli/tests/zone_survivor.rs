@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use oaat_controller::{ControllerConfig, Zone};
+use oaat_controller::{ConnectedEndpoint, ControllerConfig, EndpointResponse, Zone};
 use oaat_core::format::AudioFormat;
 use oaat_core::message::EndpointCapabilities;
 use oaat_endpoint::{EndpointConfig, EndpointEvent, EndpointTransport};
@@ -153,4 +153,61 @@ async fn a_dead_member_is_announced_to_the_survivor() {
         wait_members(&mut a, &["survivor-a"]).await,
         "the survivor was not told it is alone"
     );
+}
+
+fn stats() -> oaat_core::Message {
+    oaat_core::Message::StreamStats(oaat_core::message::StreamStats {
+        stream_id: "s".into(),
+        buffer_frames: 0,
+        drift_us: 0,
+        corrections_net_frames: 0,
+        packets_lost: 0,
+        packets_recovered: 0,
+        bit_perfect: true,
+        underruns: 0,
+    })
+}
+
+/// The reader never blocks, yet no negotiation reply is ever lost: stats
+/// fill the channel first, then more replies arrive than it has room for;
+/// a caller that reads late still gets every one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn negotiation_replies_are_never_lost() {
+    let b = endpoint("member-b").await;
+    let config = ControllerConfig {
+        controller_id: "controller-test".into(),
+        controller_name: "controller test".into(),
+        features: vec![],
+        clock_port: 0,
+        tls: false,
+    };
+    let mut conn = ConnectedEndpoint::connect(&config, b.addr).await.unwrap();
+    for _ in 0..40 {
+        b.control.send(stats()).await.unwrap();
+    }
+    for track in 0..40 {
+        b.control
+            .send(oaat_core::Message::FormatReject(
+                oaat_core::message::FormatReject {
+                    stream_id: format!("track-{track}"),
+                    reason: "test".into(),
+                },
+            ))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(conn.is_reader_alive(), "the reader must not be stuck");
+    let mut rejects = Vec::new();
+    while rejects.len() < 40 {
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.response_rx.recv())
+            .await
+            .expect("a negotiation reply was lost")
+            .expect("channel closed");
+        if let EndpointResponse::FormatReject(r) = reply {
+            rejects.push(r.stream_id);
+        }
+    }
+    let want: Vec<String> = (0..40).map(|t| format!("track-{t}")).collect();
+    assert_eq!(rejects, want, "every reply, in order");
 }

@@ -1937,7 +1937,7 @@ async fn run_multiroom(
             );
         }
         if zone.endpoint_count() == 0 {
-            println!("\nAll endpoints released their output, stopping.");
+            println!("\nNo endpoint left in the zone, stopping.");
             return;
         }
 

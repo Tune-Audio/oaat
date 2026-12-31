@@ -443,8 +443,9 @@ end to end on real hardware.
 Fallbacks: if the clock is not bootstrapped or the PTS is implausible
 (relative timestamps from a legacy controller), the Endpoint starts
 immediately. If the deadline is already past (late join, slow device), the
-Endpoint starts immediately and realigns to the controller timeline through
-drift compensation (§6.6).
+Endpoint starts immediately; inside a group it realigns to the controller
+timeline through drift compensation (§6.6). An Endpoint playing alone does
+not edit samples to catch up.
 
 ### 6.5 Buffer Management
 

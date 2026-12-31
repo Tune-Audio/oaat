@@ -18,20 +18,6 @@ const RESPONSE_CHANNEL_SLOTS: usize = 32;
 /// Slots stream stats never take, kept for negotiation replies.
 const STATS_RESERVED_SLOTS: usize = 8;
 
-/// Forwards an endpoint reply without ever blocking the TCP reader. Nothing
-/// guarantees the channel is drained (a `Zone` never reads it during a
-/// stream); a blocked reader would no longer see the endpoint disconnect, so
-/// a dead endpoint would stay in its zone. A reply that finds the channel
-/// full is dropped: nobody was reading it.
-fn forward_response(tx: &mpsc::Sender<EndpointResponse>, response: EndpointResponse) {
-    if let Err(mpsc::error::TrySendError::Full(dropped)) = tx.try_send(response) {
-        debug!(
-            response = ?std::mem::discriminant(&dropped),
-            "endpoint reply dropped: response channel full"
-        );
-    }
-}
-
 #[derive(Clone)]
 pub struct ControllerConfig {
     pub controller_id: String,
@@ -203,6 +189,23 @@ impl ConnectedEndpoint {
 
         // Channel for forwarding format negotiation responses to the caller
         let (response_tx, response_rx) = mpsc::channel::<EndpointResponse>(RESPONSE_CHANNEL_SLOTS);
+        // The TCP reader must never block: nothing guarantees the caller
+        // drains `response_rx` (a `Zone` never reads it during a stream), and
+        // a blocked reader no longer sees the endpoint disconnect, so a dead
+        // endpoint would stay in its zone. Negotiation replies go through an
+        // unbounded hand-off (one reply per proposal, so bounded by what the
+        // controller sends) and a relay task that alone waits for room: none
+        // is ever lost. Stats are optional: the reader drops them when the
+        // channel is low on room.
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<EndpointResponse>();
+        let relay_tx = response_tx.clone();
+        tokio::spawn(async move {
+            while let Some(reply) = reply_rx.recv().await {
+                if relay_tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
         let (release_tx, release_rx) = mpsc::channel::<EndpointRelease>(4);
 
         let reader_task = tokio::spawn(async move {
@@ -219,10 +222,7 @@ impl ConnectedEndpoint {
                             match msg {
                                 Message::FormatAccept(fa) => {
                                     debug!(stream_id = %fa.stream_id, "format accepted");
-                                    forward_response(
-                                        &response_tx,
-                                        EndpointResponse::FormatAccept(fa),
-                                    );
+                                    let _ = reply_tx.send(EndpointResponse::FormatAccept(fa));
                                 }
                                 Message::FormatCounter(fc) => {
                                     debug!(
@@ -231,10 +231,7 @@ impl ConnectedEndpoint {
                                         bits = fc.bits_per_sample,
                                         "format counter-proposed"
                                     );
-                                    forward_response(
-                                        &response_tx,
-                                        EndpointResponse::FormatCounter(fc),
-                                    );
+                                    let _ = reply_tx.send(EndpointResponse::FormatCounter(fc));
                                 }
                                 Message::FormatReject(fr) => {
                                     debug!(
@@ -242,20 +239,14 @@ impl ConnectedEndpoint {
                                         reason = %fr.reason,
                                         "format rejected"
                                     );
-                                    forward_response(
-                                        &response_tx,
-                                        EndpointResponse::FormatReject(fr),
-                                    );
+                                    let _ = reply_tx.send(EndpointResponse::FormatReject(fr));
                                 }
                                 Message::NextTrackReady(ntr) => {
                                     debug!(
                                         stream_id = %ntr.stream_id,
                                         "next track ready (gapless)"
                                     );
-                                    forward_response(
-                                        &response_tx,
-                                        EndpointResponse::NextTrackReady(ntr),
-                                    );
+                                    let _ = reply_tx.send(EndpointResponse::NextTrackReady(ntr));
                                 }
                                 Message::NextTrackReformat(ntf) => {
                                     debug!(
@@ -264,10 +255,7 @@ impl ConnectedEndpoint {
                                         rate = ntf.sample_rate,
                                         "next track reformat"
                                     );
-                                    forward_response(
-                                        &response_tx,
-                                        EndpointResponse::NextTrackReformat(ntf),
-                                    );
+                                    let _ = reply_tx.send(EndpointResponse::NextTrackReformat(ntf));
                                 }
                                 Message::StreamStats(ss) => {
                                     info!(
@@ -282,10 +270,8 @@ impl ConnectedEndpoint {
                                     // Stats never take the last slots: those
                                     // stay for negotiation replies.
                                     if response_tx.capacity() > STATS_RESERVED_SLOTS {
-                                        forward_response(
-                                            &response_tx,
-                                            EndpointResponse::StreamStats(ss),
-                                        );
+                                        let _ =
+                                            response_tx.try_send(EndpointResponse::StreamStats(ss));
                                     }
                                 }
                                 Message::EndpointRelease(er) => {
