@@ -8,6 +8,7 @@ pub mod discovery;
 #[cfg(feature = "flac")]
 pub mod flac_decoder;
 pub mod hal;
+pub mod servo;
 pub mod session;
 pub mod sync;
 pub mod transport;

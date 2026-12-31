@@ -114,6 +114,29 @@ impl ZoneManager {
         Ok(ep_id)
     }
 
+    /// Remove an endpoint from a zone and notify the remaining endpoints of
+    /// the updated membership (`ZoneUpdate`).
+    pub async fn remove_endpoint_from_zone_and_notify(
+        &mut self,
+        zone_id: &str,
+        endpoint_id: &str,
+    ) -> bool {
+        let Some(zone) = self.zones.get_mut(zone_id) else {
+            return false;
+        };
+        if zone.remove_endpoint_and_notify(endpoint_id).await {
+            let _ = self.event_tx.send(ZoneEvent::EndpointLeft {
+                zone_id: zone_id.to_owned(),
+                endpoint_id: endpoint_id.to_owned(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove an endpoint from a zone. Does NOT notify the remaining
+    /// endpoints: prefer [`ZoneManager::remove_endpoint_from_zone_and_notify`].
     pub fn remove_endpoint_from_zone(&mut self, zone_id: &str, endpoint_id: &str) -> bool {
         let Some(zone) = self.zones.get_mut(zone_id) else {
             return false;
@@ -144,7 +167,8 @@ impl ZoneManager {
                 .ok_or_else(|| OaatError::Protocol(format!("endpoint not found: {endpoint_id}")))?
         };
 
-        self.remove_endpoint_from_zone(from_zone, endpoint_id);
+        self.remove_endpoint_from_zone_and_notify(from_zone, endpoint_id)
+            .await;
         self.add_endpoint_to_zone(to_zone, addr).await?;
         info!(endpoint_id, from = from_zone, to = to_zone, "endpoint moved between zones");
         Ok(())

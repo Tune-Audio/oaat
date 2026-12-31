@@ -299,6 +299,10 @@ impl Zone {
             {
                 error!(endpoint = %ep_id, error = %e, "late-join format propose failed");
                 self.endpoints.remove(&ep_id);
+                // The others were told this endpoint had joined: tell them
+                // it is gone, or a lone survivor would still believe it is
+                // grouped and keep correcting its drift.
+                self.broadcast_zone_update().await;
                 return Err(e);
             }
 
@@ -372,7 +376,21 @@ impl Zone {
         }
     }
 
+    /// Remove all endpoints that are in Disconnected state and notify the
+    /// remaining endpoints of the updated membership (`ZoneUpdate`).
+    pub async fn prune_disconnected_and_notify(&mut self) -> Vec<String> {
+        let dead = self.prune_disconnected();
+        if !dead.is_empty() {
+            self.broadcast_zone_update().await;
+        }
+        dead
+    }
+
     /// Remove all endpoints that are in Disconnected state.
+    ///
+    /// Does NOT notify the remaining endpoints: prefer
+    /// [`Zone::prune_disconnected_and_notify`], or a lone survivor keeps
+    /// believing it is grouped.
     pub fn prune_disconnected(&mut self) -> Vec<String> {
         let dead: Vec<String> = self
             .endpoints
@@ -414,6 +432,9 @@ impl Zone {
         });
 
         for (id, entry) in &mut self.endpoints {
+            // A zone does not wait for replies: drop the unread ones, or
+            // they pile up for as long as the endpoint stays connected.
+            entry.endpoint.discard_responses();
             if let Err(e) = entry
                 .endpoint
                 .propose_format(

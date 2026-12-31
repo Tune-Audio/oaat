@@ -447,10 +447,14 @@ impl CpalOutput {
                 device.build_output_stream(
                     &config,
                     move |output: &mut [$sample], _: &cpal::OutputCallbackInfo| {
-                        if !playing.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
+                        if !playing.load(Ordering::Relaxed) {
                             output.fill(Default::default());
                             return;
                         }
+                        // Muted: keep consuming the ring and output silence,
+                        // so playback stays on the timeline (outside a group
+                        // nothing ever catches up a delay).
+                        let is_muted = muted.load(Ordering::Relaxed);
                         let vol = volume.load(Ordering::Relaxed);
                         let want_bytes = output.len() * bps;
                         if scratch.len() < want_bytes {
@@ -461,7 +465,7 @@ impl CpalOutput {
                         samples_played.fetch_add(samples as u64, Ordering::Relaxed);
                         underrun_detector.observe(samples, output.len(), &underruns);
                         for (i, out) in output.iter_mut().enumerate() {
-                            *out = if i < samples {
+                            *out = if i < samples && !is_muted {
                                 convert(&scratch[i * bps..(i + 1) * bps], vol)
                             } else {
                                 Default::default()
