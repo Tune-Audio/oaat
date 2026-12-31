@@ -16,7 +16,7 @@ struct Endpoint {
     addr: SocketAddr,
     events: mpsc::Receiver<EndpointEvent>,
     task: tokio::task::JoinHandle<()>,
-    _control: mpsc::Sender<oaat_core::Message>,
+    control: mpsc::Sender<oaat_core::Message>,
 }
 
 async fn endpoint(id: &str) -> Endpoint {
@@ -60,7 +60,7 @@ async fn endpoint(id: &str) -> Endpoint {
         addr,
         events,
         task,
-        _control: control,
+        control,
     }
 }
 
@@ -105,7 +105,27 @@ async fn a_dead_member_is_announced_to_the_survivor() {
         "A must first learn it is grouped"
     );
 
-    // B dies abruptly: its transport (and its connection) goes away.
+    // B reports stats for a while (more than the controller's 32-slot
+    // response channel, which a zone never drains during a stream), then
+    // dies abruptly: its transport (and its connection) goes away.
+    for _ in 0..40 {
+        b.control
+            .send(oaat_core::Message::StreamStats(
+                oaat_core::message::StreamStats {
+                    stream_id: "s".into(),
+                    buffer_frames: 0,
+                    drift_us: 0,
+                    corrections_net_frames: 0,
+                    packets_lost: 0,
+                    packets_recovered: 0,
+                    bit_perfect: true,
+                    underruns: 0,
+                },
+            ))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
     b.task.abort();
     let end = Instant::now() + Duration::from_secs(10);
     let mut pruned = Vec::new();

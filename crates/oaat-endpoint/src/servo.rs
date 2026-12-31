@@ -82,7 +82,9 @@ impl DriftServo {
     }
 
     /// `ZoneUpdate`: `members` of zone `zone_id`; `me` is this receiver's
-    /// endpoint id. An update for another zone is ignored.
+    /// endpoint id. Only the assigned zone (`ZoneAssign`) counts: an update
+    /// for another zone, or with no assignment (before `ZoneAssign`, after
+    /// `ZoneRelease`), is ignored.
     pub fn zone_updated(
         &mut self,
         zone_id: &str,
@@ -90,7 +92,7 @@ impl DriftServo {
         me: &str,
         output: &impl CorrectableOutput,
     ) {
-        if self.zone.as_deref().is_some_and(|z| z != zone_id) {
+        if self.zone.as_deref() != Some(zone_id) {
             return;
         }
         let mut distinct: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -103,7 +105,6 @@ impl DriftServo {
                 output.correct(0);
             }
         }
-        self.zone = Some(zone_id.to_owned());
         self.in_group = in_group;
     }
 
@@ -390,15 +391,23 @@ mod tests {
         let p = Probe::default();
         let mut s = DriftServo::default();
         assert!(!s.in_group(), "alone until something is declared");
+        s.zone_updated("z", &ids(&["me", "b"]), "me", &p);
+        assert!(!s.in_group(), "before ZoneAssign: ignored");
+        s.zone_assigned("z", &p);
         s.zone_updated("z", &ids(&["me"]), "me", &p);
         assert!(!s.in_group(), "one member: alone");
         s.zone_updated("z", &ids(&["me", "me"]), "me", &p);
         assert!(!s.in_group(), "duplicate: one distinct member");
         s.zone_updated("z", &ids(&["a", "b"]), "me", &p);
         assert!(!s.in_group(), "list without this receiver");
+        s.zone_updated("other", &ids(&["me", "b"]), "me", &p);
+        assert!(!s.in_group(), "another zone: ignored");
         s.zone_updated("z", &ids(&["me", "b", "c"]), "me", &p);
         assert!(s.in_group());
         s.zone_updated("other", &ids(&["me"]), "me", &p);
         assert!(s.in_group(), "update for another zone: ignored");
+        s.alone(&p);
+        s.zone_updated("z", &ids(&["me", "b"]), "me", &p);
+        assert!(!s.in_group(), "after ZoneRelease: ignored");
     }
 }

@@ -1911,7 +1911,19 @@ async fn run_multiroom(
     let start = std::time::Instant::now();
     let start_ns = now_ns() + play_delay_ns;
 
+    let mut next_health_check = std::time::Instant::now() + Duration::from_secs(2);
     while sample_offset < total_samples {
+        // A dead endpoint leaves the zone, and the others are told
+        // (ZoneUpdate): a lone survivor must not believe it is still grouped.
+        if std::time::Instant::now() >= next_health_check {
+            next_health_check += Duration::from_secs(2);
+            for id in zone.check_health() {
+                zone.mark_disconnected(&id);
+            }
+            for id in zone.prune_disconnected_and_notify().await {
+                println!("  {id} disconnected, {} endpoint(s) left", zone.endpoint_count());
+            }
+        }
         // endpoint_release (RFC §7.3.1): only that endpoint leaves the zone
         while let Ok(r) = releases.try_recv() {
             zone.remove_endpoint_and_notify(&r.endpoint_id).await;
@@ -2051,5 +2063,10 @@ mod tests {
             "only oaat_endpoint::servo may drive the correction"
         );
         assert_eq!(code.matches("servo.step(").count(), 1);
+        assert_eq!(
+            code.matches("correct(").count(),
+            0,
+            "the loop never drives CorrectableOutput itself"
+        );
     }
 }

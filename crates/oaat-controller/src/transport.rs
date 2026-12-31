@@ -252,9 +252,11 @@ impl ConnectedEndpoint {
                                         bit_perfect = ss.bit_perfect,
                                         "endpoint stream stats"
                                     );
-                                    let _ = response_tx
-                                        .send(EndpointResponse::StreamStats(ss))
-                                        .await;
+                                    // Never block the reader on stats: a zone
+                                    // does not drain this channel during a
+                                    // stream, and a blocked reader no longer
+                                    // sees the endpoint disconnect.
+                                    let _ = response_tx.try_send(EndpointResponse::StreamStats(ss));
                                 }
                                 Message::EndpointRelease(er) => {
                                     info!(
