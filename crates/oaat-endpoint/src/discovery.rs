@@ -32,6 +32,10 @@ pub struct EndpointAnnouncement {
     pub model: Option<String>,
     pub vendor: Option<String>,
     pub firmware: Option<String>,
+    /// The ID this endpoint announced before its ID scheme changed (TXT
+    /// `prev_id`, optional). `Some("")` announces an empty `prev_id`: the ID
+    /// follows the current scheme, nothing is inherited.
+    pub previous_id: Option<String>,
 }
 
 fn detect_local_ip() -> Ipv4Addr {
@@ -90,6 +94,9 @@ impl EndpointAnnouncement {
         }
         if let Some(ref fw) = self.firmware {
             props.push(("fw", fw));
+        }
+        if let Some(ref previous) = self.previous_id {
+            props.push(("prev_id", previous));
         }
 
         let service = ServiceInfo::new(
@@ -269,7 +276,24 @@ mod tests {
             model: None,
             vendor: None,
             firmware: None,
+            previous_id: None,
         }
+    }
+
+    /// `prev_id` is announced only when configured, empty included: an
+    /// endpoint without it announces exactly what it did before.
+    #[test]
+    fn prev_id_is_announced_only_when_configured() {
+        let prev = |ann: &EndpointAnnouncement| {
+            let (svc, _) = ann.service_info().unwrap();
+            svc.get_property_val_str("prev_id").map(str::to_string)
+        };
+        let mut ann = announcement("PrevId");
+        assert_eq!(prev(&ann), None);
+        ann.previous_id = Some("tune-old".into());
+        assert_eq!(prev(&ann).as_deref(), Some("tune-old"));
+        ann.previous_id = Some(String::new());
+        assert_eq!(prev(&ann).as_deref(), Some(""));
     }
 
     #[test]

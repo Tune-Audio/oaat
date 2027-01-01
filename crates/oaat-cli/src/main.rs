@@ -287,6 +287,7 @@ async fn run(cli: Cli) {
             run_endpoint(
                 ep_name,
                 file_config.endpoint.id.clone(),
+                file_config.endpoint.previous_id.clone(),
                 ep_port,
                 ep_audio_device,
                 daemon,
@@ -358,6 +359,7 @@ fn load_or_create_endpoint_id(name: &str) -> String {
 async fn run_endpoint(
     name: String,
     fixed_id: Option<String>,
+    previous_id: Option<String>,
     port: u16,
     audio_device: Option<String>,
     daemon: bool,
@@ -472,6 +474,7 @@ async fn run_endpoint(
         model: None,
         vendor: Some("MozAIk Labs".into()),
         firmware: Some(env!("CARGO_PKG_VERSION").into()),
+        previous_id: previous_id.map(|id| id.trim().to_string()),
     };
     if let Err(e) = announcement.register(&mdns) {
         warn!(error = %e, "mDNS registration failed, retrying in the background");

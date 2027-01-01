@@ -12,6 +12,7 @@ use tracing::info;
 /// port = 9740
 /// # audio_device = "default"
 /// # id = "living-room-1"   # fixed endpoint ID (default: generated, in /var/tmp)
+/// # previous_id = ""       # ID this endpoint had before (TXT `prev_id`)
 ///
 /// [capabilities]
 /// pcm_max_rate = 192000
@@ -107,6 +108,12 @@ pub struct EndpointSection {
     /// /var/tmp, keyed on the name: lost when /var/tmp doesn't survive a
     /// reboot, and changed by a rename, so controllers see a new endpoint.
     pub id: Option<String>,
+    /// The ID this same endpoint announced before its ID scheme changed,
+    /// announced as the optional TXT `prev_id` so a controller can move its
+    /// settings to the new ID. An empty string still announces `prev_id`:
+    /// it says the ID follows the current scheme and nothing is inherited.
+    /// Absent: no `prev_id`, as before.
+    pub previous_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +140,7 @@ impl Default for EndpointSection {
             audio_device: None,
             tls: false,
             id: None,
+            previous_id: None,
         }
     }
 }
@@ -280,6 +288,7 @@ on_start = "/opt/state start"
         assert!(cfg.web_ui.bind.is_loopback());
         assert_eq!(cfg.hooks.on_start.as_deref(), Some("/opt/state start"));
         assert!(cfg.endpoint.id.is_none());
+        assert!(cfg.endpoint.previous_id.is_none());
         assert!(cfg.hooks.on_stop.is_none());
         // without the sections: loopback controls, no hooks
         let cfg = EndpointFileConfig::default();
